@@ -14,12 +14,16 @@ import unittest
 from loop.viral_analyzer.research.inflow import (
     ChannelSpec,
     InflowConfig,
+    WarmupConfig,
     analyze_inflow,
     collect_channel_inflow,
     detect_auth_or_challenge,
     extract_reels_from_graphql,
     load_channels_config,
+    render_inflow_markdown,
+    render_warmup_markdown,
     run_inflow_research,
+    run_warmup,
 )
 from loop.viral_analyzer.research.inflow.pipeline import main as inflow_main
 
@@ -677,6 +681,262 @@ class TestInflowResearch(unittest.TestCase):
             sleep_fn=lambda _s: None,
         )
         self.assertEqual(res, [{"channel_id": "ai_p1", "reel_url": "https://www.facebook.com/reel/12345", "status": "liked"}])
+
+    def test_hot_keywords_and_rising_creators(self) -> None:
+        now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+        recent = (now - timedelta(hours=10)).isoformat()
+        old = (now - timedelta(days=60)).isoformat()
+
+        shared_reel = {
+            "video_id": "r1",
+            "url": "https://www.facebook.com/reel/1",
+            "caption": "Cách làm video AI tự động mỗi ngày #ai",
+            "author_handle": "small_rocket",
+            "author_followers": 5000,
+            "views": 100000,
+            "published_at": recent,
+        }
+        captures = [
+            {
+                "channel_id": "ch1",
+                "topic": "ai",
+                "platform": "facebook",
+                "reels": [
+                    shared_reel,
+                    {
+                        "video_id": "r2",
+                        "url": "https://www.facebook.com/reel/2",
+                        "caption": "Hướng dẫn làm video AI siêu nhanh",
+                        "author_handle": "creator_2",
+                        "author_followers": 8000,
+                        "views": 20000,
+                        "published_at": recent,
+                    },
+                    {
+                        "video_id": "r3",
+                        "url": "https://www.facebook.com/reel/3",
+                        "caption": "Bí quyết làm video AI viral",
+                        "author_handle": "creator_3",
+                        "author_followers": 10000,
+                        "views": 15000,
+                        "published_at": recent,
+                    },
+                    {
+                        "video_id": "r4",
+                        "url": "https://www.facebook.com/reel/4",
+                        "caption": "Tool làm video AI miễn phí",
+                        "author_handle": "creator_4",
+                        "author_followers": 12000,
+                        "views": 12000,
+                        "published_at": recent,
+                    },
+                    {
+                        "video_id": "r5",
+                        "url": "https://www.facebook.com/reel/5",
+                        "caption": "Review cũ không liên quan",
+                        "author_handle": "big_slow",
+                        "author_followers": 500000,
+                        "views": 50000,
+                        "published_at": old,
+                    },
+                ],
+            },
+            # Same reel r1 seen on ch2 must NOT double-count creator or views.
+            {"channel_id": "ch2", "topic": "ai", "platform": "facebook", "reels": [shared_reel]},
+        ]
+
+        report = analyze_inflow(captures, now=now)
+        topic = report["topics"]["ai"]
+        hot_kw = {k["phrase"]: k for k in topic["hot_keywords"]}
+        self.assertIn("làm video ai", hot_kw)
+        self.assertEqual(hot_kw["làm video ai"]["creator_count"], 4)
+        self.assertEqual(hot_kw["làm video ai"]["reel_count"], 4)
+        self.assertEqual(hot_kw["làm video ai"]["total_views"], 147000)
+        self.assertTrue(hot_kw["làm video ai"]["is_trend"])
+
+        rising = topic["rising_creators"]
+        self.assertEqual(rising[0]["author_handle"], "small_rocket")
+        self.assertEqual(rising[0]["max_outlier_ratio"], 20.0)
+        self.assertEqual(rising[0]["recent_30d_views"], 100000)
+        handles = [r["author_handle"] for r in rising]
+        self.assertLess(handles.index("small_rocket"), handles.index("big_slow"))
+
+        md = render_inflow_markdown(report)
+        self.assertIn("làm video ai", md)
+        self.assertIn("Trend (4+)", md)
+        self.assertIn("Rising Score", md)
+
+    def test_warmup_persistence_caps_and_circuit_breaker(self) -> None:
+        ch = ChannelSpec(
+            channel_id="ai_p2",
+            topic="ai_teaching",
+            platform="facebook",
+            handle="giupmehocai",
+            follow_pages=("https://www.facebook.com/seed_page",),
+        )
+        now = [1_700_000_000.0]
+        liked_calls: list[str] = []
+        followed_calls: list[str] = []
+        session_idx = [0]
+
+        def fake_clock() -> float:
+            return now[0]
+
+        def fake_sleep(sec: float) -> None:
+            now[0] += sec
+
+        def fake_collect(_ch: ChannelSpec, _cfg: InflowConfig, **_kw: object) -> dict:
+            session_idx[0] += 1
+            return {
+                "status": "ok",
+                "reels": [
+                    {"video_id": "v1", "url": "https://www.facebook.com/reel/1", "author_handle": "c1", "author_url": "https://www.facebook.com/c1", "caption": "Claude tutorial", "likes": 150},
+                    {"video_id": "v2", "url": "https://www.facebook.com/reel/2", "author_handle": "c2", "author_url": "https://www.facebook.com/c2", "caption": "AI workflow", "likes": 50},
+                    {"video_id": "v3", "url": "https://www.facebook.com/reel/3", "author_handle": "c3", "author_url": "https://www.facebook.com/c3", "caption": "Cooking recipe", "likes": 500},
+                ],
+            }
+
+        def fake_decide(_state: object, _questions: dict, **_kw: object) -> dict:
+            return {"0": {"score": 2.6}, "1": {"score": 2.2}, "2": {"score": 0.1}}
+
+        def fake_like(_ch: ChannelSpec, url: str, _cfg: InflowConfig) -> dict:
+            liked_calls.append(url)
+            return {"status": "liked"}
+
+        def fake_follow(_ch: ChannelSpec, url: str, _cfg: InflowConfig) -> dict:
+            followed_calls.append(url)
+            return {"status": "followed"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "prod_run_1"
+            cfg = WarmupConfig(
+                duration_hours=2.0,
+                min_interval_min=60.0,
+                max_interval_min=60.0,
+                min_follow_likes=0,
+                action_min_jitter_sec=0.0,
+                action_max_jitter_sec=0.0,
+            )
+            state = run_warmup(
+                ch,
+                cfg,
+                run_dir=run_dir,
+                collector_fn=fake_collect,
+                decision_fn=fake_decide,
+                like_fn=fake_like,
+                follow_fn=fake_follow,
+                sleep_fn=fake_sleep,
+                clock_fn=fake_clock,
+            )
+            self.assertTrue(state["completed"])
+            self.assertEqual(len(state["sessions"]), 2)
+            self.assertEqual(len(state["liked"]), 2)
+            self.assertEqual(len(state["followed"]), 2)
+            self.assertEqual(len(state["off_topic"]), 1)
+            self.assertTrue((run_dir / "state.json").exists())
+            self.assertTrue((run_dir / "report.json").exists())
+            md = (run_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("Liked Contents", md)
+            self.assertIn("Followed Pages", md)
+            self.assertIn("Off-Topic / Rejected Content", md)
+            self.assertIn("Cooking recipe", md)
+            self.assertIn("Current activity", md)
+
+            events = [
+                json.loads(line)["event"]
+                for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            for expected in ("session_start", "off_topic", "like", "follow", "sleep", "complete"):
+                self.assertIn(expected, events)
+
+            # Re-running against a completed state.json must be a no-op (no duplicate actions).
+            resumed = run_warmup(
+                ch,
+                cfg,
+                run_dir=run_dir,
+                collector_fn=fake_collect,
+                decision_fn=fake_decide,
+                like_fn=fake_like,
+                follow_fn=fake_follow,
+                sleep_fn=fake_sleep,
+                clock_fn=fake_clock,
+            )
+            self.assertTrue(resumed["completed"])
+            self.assertEqual(len(liked_calls), 2)
+            self.assertEqual(len(followed_calls), 2)
+
+            # Challenge circuit-breaker must halt immediately without attempting follows.
+            cb_dir = Path(tmp) / "cb_run"
+            cb_follows: list[str] = []
+            cb_state = run_warmup(
+                ch,
+                cfg,
+                run_dir=cb_dir,
+                collector_fn=fake_collect,
+                decision_fn=fake_decide,
+                like_fn=lambda _c, _u, _cfg: {"status": "challenge_detected"},
+                follow_fn=lambda _c, u, _cfg: cb_follows.append(u) or {"status": "followed"},
+                sleep_fn=fake_sleep,
+                clock_fn=fake_clock,
+            )
+            self.assertEqual(cb_state["halted_reason"], "challenge_detected")
+            self.assertEqual(cb_follows, [])
+
+            # Follow gate: min_follow_likes=100 skips 50-like reel (c2) and follows 150-like reel (c1).
+            likes_gate_follows: list[str] = []
+            run_warmup(
+                ch,
+                WarmupConfig(duration_hours=1.0, min_interval_min=60.0, max_interval_min=60.0, min_follow_likes=100, action_min_jitter_sec=0.0, action_max_jitter_sec=0.0),
+                run_dir=Path(tmp) / "likes_gate_run",
+                collector_fn=fake_collect,
+                decision_fn=fake_decide,
+                like_fn=fake_like,
+                follow_fn=lambda _c, u, _cfg: likes_gate_follows.append(u) or {"status": "followed"},
+                sleep_fn=fake_sleep,
+                clock_fn=fake_clock,
+            )
+            self.assertEqual(likes_gate_follows, ["https://www.facebook.com/c1"])
+
+            # Transient scan error must retry instead of halting permanently.
+            flaky_dir = Path(tmp) / "flaky_run"
+            flaky_calls = [0]
+
+            def flaky_collect(_ch: ChannelSpec, _cfg: InflowConfig, **_kw: object) -> dict:
+                flaky_calls[0] += 1
+                if flaky_calls[0] == 1:
+                    return {"status": "error", "error": "timed out", "reels": []}
+                return fake_collect(_ch, _cfg, **_kw)
+
+            flaky_state = run_warmup(
+                ch,
+                WarmupConfig(duration_hours=1.0, min_interval_min=60.0, max_interval_min=60.0, action_min_jitter_sec=0.0, action_max_jitter_sec=0.0),
+                run_dir=flaky_dir,
+                collector_fn=flaky_collect,
+                decision_fn=fake_decide,
+                like_fn=fake_like,
+                follow_fn=fake_follow,
+                sleep_fn=fake_sleep,
+                clock_fn=fake_clock,
+            )
+            self.assertIsNone(flaky_state["halted_reason"])
+            self.assertEqual(flaky_state["consecutive_errors"], 0)
+            self.assertEqual(len(flaky_state["sessions"]), 1)
+            flaky_events = [
+                json.loads(line)["event"]
+                for line in (flaky_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertIn("scan_error", flaky_events)
+
+            # Quiet hours helper: active at 23:30, sleeps 2.5h (9000s) at 02:30 for "1-5".
+            from loop.viral_analyzer.research.inflow.warmup import _quiet_sleep_seconds
+
+            local_tz = datetime.now().astimezone().tzinfo
+            ts_0230 = datetime(2026, 12, 28, 2, 30, tzinfo=local_tz).timestamp()
+            ts_2330 = datetime(2026, 12, 27, 23, 30, tzinfo=local_tz).timestamp()
+            self.assertAlmostEqual(_quiet_sleep_seconds(ts_0230, "1-5"), 9000.0, delta=1.0)
+            self.assertEqual(_quiet_sleep_seconds(ts_2330, "1-5"), 0.0)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,7 @@ class ChannelSpec:
     proxy_server: Optional[str] = None
     feed_url: Optional[str] = None
     follow_pages: Tuple[str, ...] = ()
+    vibe: str = ""
 
     @property
     def resolved_feed_url(self) -> str:
@@ -107,6 +108,7 @@ def _parse_channel_entry(raw: Dict[str, Any], default_topic: str = "default") ->
         proxy_server=str(raw["proxy_server"]).strip() if raw.get("proxy_server") else None,
         feed_url=str(raw["feed_url"]).strip() if raw.get("feed_url") else None,
         follow_pages=follow_pages,
+        vibe=str(raw.get("vibe") or "").strip(),
     )
 
 
@@ -163,6 +165,7 @@ def load_channels_config(path: Path) -> List[ChannelSpec]:
                 proxy_server=spec.proxy_server,
                 feed_url=spec.feed_url,
                 follow_pages=spec.follow_pages,
+                vibe=spec.vibe,
             )
         )
     return resolved

@@ -25,11 +25,18 @@ from loop.viral_analyzer.research.inflow.pipeline import (
     render_inflow_markdown,
     run_inflow_research,
 )
+from loop.viral_analyzer.research.inflow.warmup import (
+    WarmupConfig,
+    render_warmup_markdown,
+    run_warmup,
+    score_reels_vibe,
+)
 
 __all__ = [
     "ChannelSpec",
     "FEED_URLS",
     "InflowConfig",
+    "WarmupConfig",
     "analyze_inflow",
     "collect_channel_inflow",
     "detect_auth_or_challenge",
@@ -43,5 +50,8 @@ __all__ = [
     "load_snapshots_from_path",
     "normalize_inflow_reel",
     "render_inflow_markdown",
+    "render_warmup_markdown",
     "run_inflow_research",
+    "run_warmup",
+    "score_reels_vibe",
 ]

@@ -37,6 +37,7 @@ def collect_research_data(
     run_id: Optional[str] = None,
     trend_run_id: Optional[str] = None,
     content_run_id: Optional[str] = None,
+    warmup_run_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Discover and load inflow, outlier-topic/creators, and outlier-profile research JSONs."""
     local_dir = repo_root / "local"
@@ -93,6 +94,111 @@ def collect_research_data(
             first_id = inflow_runs[0]["id"]
             inflow_payload = _read_json_safe(run_paths[first_id])
             inflow_source = inflow_runs[0]["path"]
+
+    warmup_root = research_db / "inflow_research" / "warmup"
+    inflow_warmup_runs: List[Dict[str, Any]] = []
+    warmup_paths: Dict[str, Path] = {}
+    if warmup_root.is_dir():
+        warmup_entries: List[tuple[float, str, Dict[str, Any], Path]] = []
+        for entry in warmup_root.iterdir():
+            st_path = entry / "state.json"
+            if not entry.is_dir() or not st_path.is_file():
+                continue
+            wdata = _read_json_safe(st_path)
+            if not wdata:
+                continue
+            warmup_entries.append((float(wdata.get("updated_epoch") or 0.0), entry.name, wdata, st_path))
+        warmup_entries.sort(key=lambda t: (-t[0], t[1]))
+        for _epoch, wid, wdata, st_path in warmup_entries:
+            warmup_paths[wid] = st_path
+            w_status = "completed" if wdata.get("completed") else (wdata.get("halted_reason") or (wdata.get("current_activity") or {}).get("phase") or "running")
+            inflow_warmup_runs.append({
+                "id": wid,
+                "path": str(st_path.relative_to(repo_root)),
+                "channel_id": wdata.get("channel_id") or "",
+                "handle": wdata.get("handle") or "",
+                "topic": wdata.get("topic") or "",
+                "status": w_status,
+                "completed": bool(wdata.get("completed")),
+                "halted_reason": wdata.get("halted_reason"),
+                "sessions_count": len(wdata.get("sessions") or []),
+                "liked_count": len(wdata.get("liked") or []),
+                "followed_count": len(wdata.get("followed") or []),
+                "off_topic_count": len(wdata.get("off_topic") or []),
+                "updated_at": wdata.get("updated_at"),
+            })
+
+    selected_warmup_run_id = (
+        warmup_run_id
+        if (warmup_run_id and warmup_run_id in warmup_paths)
+        else (inflow_warmup_runs[0]["id"] if inflow_warmup_runs else None)
+    )
+    inflow_warmup_payload: Optional[Dict[str, Any]] = None
+    inflow_warmup_source: Optional[str] = None
+    if selected_warmup_run_id:
+        st_path = warmup_paths[selected_warmup_run_id]
+        wdata = _read_json_safe(st_path)
+        if wdata is not None:
+            recent_events: List[Dict[str, Any]] = []
+            ev_path = st_path.parent / "events.jsonl"
+            if ev_path.is_file():
+                try:
+                    raw_lines = [ln for ln in ev_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    for ln in reversed(raw_lines[-30:]):
+                        try:
+                            ev = json.loads(ln)
+                            if isinstance(ev, dict):
+                                recent_events.append(ev)
+                        except ValueError:
+                            continue
+                except OSError:
+                    pass
+            metrics_by_url: Dict[str, Dict[str, int]] = {}
+            for snap_path in sorted(st_path.parent.glob("session_*/snapshots/*.json")):
+                snap = _read_json_safe(snap_path)
+                if not snap:
+                    continue
+                for r in snap.get("reels") or []:
+                    if not isinstance(r, dict):
+                        continue
+                    r_url = str(r.get("url") or r.get("reel_url") or "").strip().rstrip("/").lower()
+                    if not r_url:
+                        continue
+                    metrics_by_url[r_url] = {
+                        "likes": int(r.get("likes") or r.get("like_count") or 0),
+                        "comments": int(r.get("comments") or r.get("comment_count") or 0),
+                        "shares": int(r.get("shares") or r.get("share_count") or 0),
+                    }
+
+            def _with_metrics(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                out: List[Dict[str, Any]] = []
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    m = metrics_by_url.get(str(it.get("url") or "").strip().rstrip("/").lower())
+                    if m:
+                        it = {
+                            **it,
+                            "likes": int(it.get("likes") if it.get("likes") is not None else m["likes"]),
+                            "comments": int(it.get("comments") if it.get("comments") is not None else m["comments"]),
+                            "shares": int(it.get("shares") if it.get("shares") is not None else m["shares"]),
+                        }
+                    fp = it.get("frame_path")
+                    if fp and Path(str(fp)).is_file():
+                        it = {
+                            **it,
+                            "frame_url": f"/api/warmup-frame?run={selected_warmup_run_id}&file={Path(str(fp)).name}",
+                        }
+                    out.append(it)
+                return out
+
+            inflow_warmup_payload = {
+                **wdata,
+                "liked": _with_metrics(wdata.get("liked") or []),
+                "off_topic": _with_metrics(wdata.get("off_topic") or []),
+                "recent_events": recent_events,
+            }
+            inflow_warmup_source = str(st_path.relative_to(repo_root))
 
     outlier_db_dir = research_db / "outlier_research"
     pipeline_files = sorted((local_dir / "app-runs").glob("pipeline_*/latest.json"))
@@ -345,11 +451,14 @@ def collect_research_data(
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "selected_run_id": run_id or (inflow_runs[0]["id"] if inflow_runs else None),
+        "selected_warmup_run_id": selected_warmup_run_id,
         "selected_trend_run_id": trend_run_id or (kt_runs[0]["id"] if kt_runs else None),
         "selected_content_run_id": selected_content_run_id,
         "pages": pages,
         "inflow_runs": inflow_runs,
         "inflow": inflow_payload,
+        "inflow_warmup_runs": inflow_warmup_runs,
+        "inflow_warmup": inflow_warmup_payload,
         "keyword_trend_runs": kt_runs,
         "keyword_trend_7d": kt_payload,
         "keyword_content_runs": kc_runs,
@@ -366,6 +475,7 @@ def collect_research_data(
         "sources": {
             "pages": str(pages_path.relative_to(repo_root)) if pages_path.is_file() else None,
             "inflow": inflow_source,
+            "inflow_warmup": inflow_warmup_source,
             "keyword_trend_7d": kt_source,
             "keyword_content": kc_source,
             "keyword_seed_7d": ks_source,
@@ -553,14 +663,31 @@ def make_handler(repo_root: Path = REPO_ROOT, web_dir: Path = WEB_DIR) -> type[B
                 run_id = (qs.get("run") or [None])[0]
                 trend_run_id = (qs.get("trend_run") or [None])[0]
                 content_run_id = (qs.get("content_run") or [None])[0]
+                warmup_run_id = (qs.get("warmup_run") or [None])[0]
                 payload = collect_research_data(
                     repo_root=repo_root,
                     run_id=run_id,
                     trend_run_id=trend_run_id,
                     content_run_id=content_run_id,
+                    warmup_run_id=warmup_run_id,
                 )
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self._send_bytes(200, "application/json; charset=utf-8", body, send_body)
+                return
+
+            if path == "/api/warmup-frame":
+                qs = parse_qs(parsed.query)
+                wrun = Path((qs.get("run") or [""])[0]).name
+                fname = Path((qs.get("file") or [""])[0]).name
+                if not wrun or not fname or not fname.lower().endswith((".jpg", ".jpeg", ".png")):
+                    self._send_bytes(400, "application/json; charset=utf-8", b'{"error":"invalid_frame_params"}', send_body)
+                    return
+                frame_file = repo_root / "local" / "research_db" / "inflow_research" / "warmup" / wrun / "frames" / fname
+                if not frame_file.is_file():
+                    self._send_bytes(404, "application/json; charset=utf-8", b'{"error":"not_found"}', send_body)
+                    return
+                ctype = "image/png" if fname.lower().endswith(".png") else "image/jpeg"
+                self._send_bytes(200, ctype, frame_file.read_bytes(), send_body)
                 return
 
             if path == "/api/keyword-seed-run":
@@ -600,6 +727,7 @@ def run_check(repo_root: Path = REPO_ROOT) -> int:
     data = collect_research_data(repo_root=repo_root)
     assert "generated_at" in data, "missing generated_at"
     assert isinstance(data["inflow_runs"], list), "inflow_runs must be list"
+    assert "inflow_warmup_runs" in data and isinstance(data["inflow_warmup_runs"], list), "inflow_warmup_runs must be list"
     assert data["inflow"] is not None, "expected inflow research data"
     assert data["outlier_topic"] is not None, "expected outlier_topic research data"
 
@@ -622,6 +750,7 @@ def run_check(repo_root: Path = REPO_ROOT) -> int:
 
     print("OK", json.dumps({
         "inflow_runs": len(data["inflow_runs"]),
+        "inflow_warmup_runs": len(data["inflow_warmup_runs"]),
         "matched_reels": len((data["inflow"] or {}).get("matched_reels") or []),
         "outlier_posts": len((data["outlier_topic"] or {}).get("posts") or []),
         "has_profile": data["outlier_profile"] is not None,

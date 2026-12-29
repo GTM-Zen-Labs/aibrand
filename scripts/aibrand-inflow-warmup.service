@@ -1,0 +1,18 @@
+[Unit]
+Description=AIBrand 8-hour persistent Facebook Reels AI warmup (ai_page_2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/vinh/computer-science/social-content/projects/aibrand
+Environment=PYTHONPATH=tools
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+ExecStart=/home/vinh/.local/bin/uv run python -m loop.viral_analyzer.research.inflow.warmup --channels local/research_db/inflow_research/channels.json --channel-id ai_page_2 --vibe "Vietnamese AI teaching / practical AI tools, prompts, tutorials, and everyday AI workflows (giupmehocai / ai_teaching)" --duration-hours 8 --quiet-hours 1-5 --like-threshold 1.5 --follow-threshold 2.1 --min-follow-likes 100 --run-dir local/research_db/inflow_research/warmup/prod_run_2
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -29,6 +30,124 @@ from loop.viral_analyzer.collect.platforms import canonicalize_reel_url, fallbac
 from loop.viral_analyzer.config import ViralAnalyzerConfig, classify_pool
 
 _POOL_CFG = ViralAnalyzerConfig()
+_URL_RE = re.compile(r"https?://\S+|#\S+|@\S+")
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_STOPWORDS = frozenset({
+    "là", "của", "và", "có", "một", "những", "các", "cho", "với", "trong", "khi",
+    "này", "đó", "thì", "mà", "không", "cũng", "để", "như", "được", "từ", "đến",
+    "lại", "rất", "đã", "đang", "sẽ", "về", "hay", "hoặc", "nhưng", "vì", "nên",
+    "anh", "em", "mình", "bạn", "người", "nó", "ra", "vào", "lên", "trên", "dưới",
+    "cái", "con", "ở", "tại", "bị", "bởi", "nào", "gì", "sao", "nhé", "nha", "ạ",
+    "the", "and", "for", "with", "this", "that", "from", "your", "you", "are",
+    "was", "have", "has", "how", "what", "why", "who", "when", "where", "into",
+    "about", "just", "more", "will", "can", "all", "our", "out", "not", "but",
+    "to", "of", "in", "on", "at", "is", "it", "a", "an", "by", "as", "or", "be",
+})
+
+
+def _extract_hot_keywords(
+    reels: Sequence[Dict[str, Any]],
+    *,
+    min_creators: int = 2,
+    trend_creators: int = 4,
+    limit: int = 15,
+) -> List[Dict[str, Any]]:
+    """Group repeated 2-3 word caption phrases across distinct creators.
+
+    # ponytail: simple whitespace n-grams + small stopword list; swap in a
+    # Vietnamese word segmenter / LLM clustering if noisy phrases dominate.
+    """
+    creators_by_phrase: Dict[str, set[str]] = defaultdict(set)
+    reels_by_phrase: Dict[str, set[str]] = defaultdict(set)
+    views_by_phrase: Dict[str, int] = defaultdict(int)
+
+    for r in reels:
+        caption = _URL_RE.sub(" ", str(r.get("caption") or ""))
+        tokens = [t.lower() for t in _WORD_RE.findall(caption) if not t.isdigit()]
+        if len(tokens) < 2:
+            continue
+        vid = str(r.get("video_id") or r.get("url") or "")
+        creator = str(r.get("author_handle") or vid).strip().lower()
+        views = int(r.get("views") or 0)
+        seen_in_reel: set[str] = set()
+        for n in (2, 3):
+            for i in range(len(tokens) - n + 1):
+                gram = tokens[i : i + n]
+                if gram[0] in _STOPWORDS or gram[-1] in _STOPWORDS:
+                    continue
+                if any(len(tok) < 2 for tok in gram):
+                    continue
+                phrase = " ".join(gram)
+                if phrase not in seen_in_reel:
+                    seen_in_reel.add(phrase)
+                    creators_by_phrase[phrase].add(creator)
+                    reels_by_phrase[phrase].add(vid)
+                    views_by_phrase[phrase] += views
+
+    rows = [
+        {
+            "phrase": phrase,
+            "creator_count": len(creators),
+            "reel_count": len(reels_by_phrase[phrase]),
+            "total_views": views_by_phrase[phrase],
+            "is_trend": len(creators) >= trend_creators,
+            "sample_creators": sorted(creators)[:5],
+        }
+        for phrase, creators in creators_by_phrase.items()
+        if len(creators) >= min_creators
+    ]
+    rows.sort(key=lambda x: (-x["creator_count"], -x["total_views"], -x["reel_count"], x["phrase"]))
+    return rows[:limit]
+
+
+def _rank_rising_creators(
+    reels: Sequence[Dict[str, Any]],
+    *,
+    recent_hours: float = 720.0,
+    limit: int = 10,
+) -> List[Dict[str, Any]]:
+    """Aggregate unique reels by creator and rank by recent velocity + outlier ratio."""
+    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in reels:
+        handle = str(r.get("author_handle") or "").strip().lower()
+        if handle:
+            grouped[handle].append(r)
+
+    rows: List[Dict[str, Any]] = []
+    for handle, items in grouped.items():
+        total_views = sum(int(it.get("views") or 0) for it in items)
+        recent_30d_views = sum(
+            int(it.get("views") or 0)
+            for it in items
+            if it.get("age_hours") is not None and float(it["age_hours"]) <= recent_hours
+        )
+        vph_vals = [float(it["views_per_hour"]) for it in items if it.get("views_per_hour") is not None]
+        avg_vph = round(sum(vph_vals) / len(vph_vals), 1) if vph_vals else None
+        ratios = [float(it["outlier_ratio"]) for it in items if it.get("outlier_ratio") is not None]
+        max_ratio = round(max(ratios), 2) if ratios else None
+        followers_vals = [int(it["author_followers"]) for it in items if it.get("author_followers")]
+        followers = max(followers_vals) if followers_vals else None
+        author_url = next((str(it.get("author_url") or "") for it in items if it.get("author_url")), "")
+
+        base_views = recent_30d_views if recent_30d_views > 0 else total_views
+        vel_term = math.log10(max(0.0, avg_vph or 0.0) + 1.0)
+        ratio_term = min(max_ratio or 0.0, 10.0) * 0.5
+        rising_score = round(math.log10(max(0, base_views) + 1.0) * 2.0 + vel_term + ratio_term, 3)
+
+        rows.append({
+            "author_handle": handle,
+            "author_url": author_url,
+            "author_followers": followers,
+            "reel_count": len(items),
+            "total_views": total_views,
+            "recent_30d_views": recent_30d_views,
+            "avg_views_per_hour": avg_vph,
+            "max_outlier_ratio": max_ratio,
+            "rising_score": rising_score,
+        })
+
+    rows.sort(key=lambda x: (-x["rising_score"], -x["recent_30d_views"], -x["total_views"], x["author_handle"]))
+    return rows[:limit]
 
 
 def _freshness_bucket(age_hours: Optional[float]) -> str:
@@ -351,6 +470,7 @@ def analyze_inflow(
         top_reels.sort(key=lambda x: (-x["wave_score"], -x["channel_convergence"], -x["views"]))
         topic_matched.sort(key=lambda x: (-x["channel_convergence"], -x["views"], -(x["outlier_ratio"] or 0)))
 
+        unique_topic_reels = list(best_reel_by_vid.values())
         topics_out[topic] = {
             "channel_count": len(ch_entries),
             "total_reels_scanned": len(all_topic_reels),
@@ -363,6 +483,8 @@ def analyze_inflow(
                 "hashtags": _convergence_items(hashtag_sets, min_channels=2, limit=15),
                 "audio": _convergence_items(audio_sets, min_channels=2, limit=10),
             },
+            "hot_keywords": _extract_hot_keywords(unique_topic_reels),
+            "rising_creators": _rank_rising_creators(unique_topic_reels),
             "top_wave_reels": top_reels[:15],
             "drift": _compute_drift(topic, topic_summary, previous_report),
             **topic_summary,
@@ -449,6 +571,32 @@ def render_inflow_markdown(report: Dict[str, Any]) -> str:
                 lines.append(
                     f"| {r['wave_score']} | {r['channel_convergence']}/{tdata['channel_count']} | "
                     f"{r['views']} | {r['content_format']} | {r['author_handle'] or '-'} | {r['url']} |"
+                )
+
+        hot_kw = tdata.get("hot_keywords") or []
+        if hot_kw:
+            lines.extend([
+                "",
+                "| Phrase | Creators | Trend (4+) | Reels | Total Views |",
+                "|---|---:|---|---:|---:|",
+            ])
+            for kw in hot_kw[:10]:
+                lines.append(
+                    f"| {kw['phrase']} | {kw['creator_count']} | {'yes' if kw['is_trend'] else 'no'} | "
+                    f"{kw['reel_count']} | {kw['total_views']} |"
+                )
+
+        rising = tdata.get("rising_creators") or []
+        if rising:
+            lines.extend([
+                "",
+                "| Rising Score | Author | Followers | 30d Views | Avg VPH | Max Ratio |",
+                "|---:|---|---:|---:|---:|---:|",
+            ])
+            for rc in rising[:10]:
+                lines.append(
+                    f"| {rc['rising_score']} | {rc['author_handle']} | {rc['author_followers'] or '-'} | "
+                    f"{rc['recent_30d_views']} | {rc['avg_views_per_hour'] or '-'} | {rc['max_outlier_ratio'] or '-'} |"
                 )
 
     fc = report.get("filter_criteria") or {}
