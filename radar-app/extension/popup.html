@@ -20,7 +20,7 @@
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    width: 320px;
+    width: 340px;
     padding: 14px;
     font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
     font-size: 13px;
@@ -31,7 +31,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
   h1 { margin: 0; font-size: 15px; }
   .pill {
@@ -46,6 +46,19 @@
   .pill.paused_checkpoint { color: var(--warn); border-color: #8d6820; background: #2b210d; }
   .pill.done { color: var(--sky); border-color: #35588c; background: #142238; }
   .pill.stopped { color: var(--danger); border-color: #84314a; background: #2c141d; }
+  .detect-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 10px;
+    font-size: 11px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7px 9px;
+  }
+  .detect-bar strong { color: var(--accent); }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -61,8 +74,17 @@
     font-size: 11px;
     color: var(--muted);
   }
-  .row { display: grid; grid-template-columns: 1fr 90px; gap: 8px; }
-  input, select, button {
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: end; }
+  .check {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text);
+    cursor: pointer;
+    padding-bottom: 6px;
+  }
+  input, textarea, button {
     font: inherit;
     font-size: 12px;
     border-radius: 7px;
@@ -71,9 +93,11 @@
     color: var(--text);
     padding: 7px 9px;
   }
+  textarea { resize: vertical; min-height: 48px; }
   button { cursor: pointer; font-weight: 600; }
   button:hover { border-color: var(--sky); }
   button:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-xs { padding: 3px 7px; font-size: 11px; }
   .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 2px; }
   .btn-start { background: #173a2f; border-color: #2f7d61; color: var(--accent); }
   .btn-stop { background: #3a1824; border-color: #84314a; color: var(--danger); }
@@ -89,14 +113,21 @@
     gap: 8px;
   }
   .checkpoint.show { display: grid; }
-  .progress {
+  .stats {
     margin-top: 10px;
-    display: flex;
-    justify-content: space-between;
-    font-size: 12px;
-    color: var(--muted);
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    text-align: center;
   }
-  .progress strong { color: var(--text); }
+  .stat {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 4px;
+  }
+  .stat .k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+  .stat .v { font-size: 13px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
   .err {
     margin-top: 6px;
     font-size: 11px;
@@ -104,10 +135,7 @@
     word-break: break-word;
     min-height: 14px;
   }
-  .footer {
-    margin-top: 10px;
-    display: grid;
-  }
+  .footer { margin-top: 8px; display: grid; }
 </style>
 </head>
 <body>
@@ -116,20 +144,26 @@
     <span id="statusPill" class="pill">idle</span>
   </div>
 
+  <div class="detect-bar">
+    <div>
+      <strong id="detectedPlatform">Auto-detecting…</strong>
+      <span id="detectedProfile" style="color:var(--muted)"></span>
+    </div>
+    <button id="btnDetect" class="btn-xs" type="button">↻ Detect</button>
+  </div>
+
   <div class="card">
     <div class="row">
-      <label>Platform
-        <select id="platform">
-          <option value="tiktok">TikTok ForYou</option>
-          <option value="facebook">Facebook Reels</option>
-        </select>
+      <label>Duration (min)
+        <input id="durationMin" type="number" min="0.5" max="180" step="0.5" value="5" />
       </label>
-      <label>Target
-        <input id="targetPosts" type="number" min="1" max="500" value="30" />
+      <label class="check">
+        <input id="autoEngage" type="checkbox" checked />
+        Auto Like &amp; Follow
       </label>
     </div>
-    <label>Topic / Tag (optional)
-      <input id="topic" type="text" placeholder="e.g. ai tools" />
+    <label>Profile Style (used to assess Like &amp; Follow)
+      <textarea id="profileStyle" placeholder="e.g. AI tools, coding automation, SaaS reviews"></textarea>
     </label>
     <div class="btns">
       <button id="btnStart" class="btn-start" type="button">Start Scan</button>
@@ -145,10 +179,13 @@
     </div>
   </div>
 
-  <div class="progress">
-    <span>Captured: <strong id="capturedText">0 / 30</strong></span>
-    <span id="runIdText">—</span>
+  <div class="stats">
+    <div class="stat"><div class="k">Timer</div><div class="v" id="timerText">00:00</div></div>
+    <div class="stat"><div class="k">Posts</div><div class="v" id="capturedText">0</div></div>
+    <div class="stat"><div class="k">Liked</div><div class="v" id="likedText">0</div></div>
+    <div class="stat"><div class="k">Followed</div><div class="v" id="followedText">0</div></div>
   </div>
+
   <div id="errText" class="err"></div>
 
   <div class="footer">

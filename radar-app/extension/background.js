@@ -3,36 +3,72 @@ const FEED_URLS = {
   facebook: "https://www.facebook.com/reel/"
 };
 
+const DASHBOARD_URL = "http://127.0.0.1:8787/";
+const DEFAULT_API_BASE = "http://127.0.0.1:8787";
+const EXTERNAL_COMMANDS = new Set([
+  "PING",
+  "DETECT_CONTEXT",
+  "UPDATE_PROFILE_STYLE",
+  "START_SCAN",
+  "STOP_SCAN",
+  "RESUME_SCAN",
+  "FOCUS_TAB",
+  "OPEN_DASHBOARD"
+]);
+
 const scanState = {
   active: false,
   runId: null,
-  platform: "tiktok",
+  platform: "",
+  profile: { handle: "", display_name: "", bio: "", style_description: "" },
   tabId: null,
-  apiBase: "http://127.0.0.1:8787",
-  targetPosts: 30,
+  apiBase: DEFAULT_API_BASE,
+  durationSec: 300,
+  endsAt: null,
+  autoEngage: true,
   capturedCount: 0,
+  likedCount: 0,
+  followedCount: 0,
   status: "idle",
   lastError: "",
   buffer: []
 };
 
 let flushTimer = null;
+let countdownTimer = null;
 let flushing = false;
 const keepalivePorts = new Set();
 
 function snapshot() {
+  const remainingSec =
+    scanState.active && scanState.endsAt
+      ? Math.max(0, Math.ceil((scanState.endsAt - Date.now()) / 1000))
+      : 0;
   return {
     active: scanState.active,
     runId: scanState.runId,
     platform: scanState.platform,
+    profile: scanState.profile,
     tabId: scanState.tabId,
     apiBase: scanState.apiBase,
-    targetPosts: scanState.targetPosts,
+    durationSec: scanState.durationSec,
+    endsAt: scanState.endsAt,
+    remainingSec,
+    autoEngage: scanState.autoEngage,
     capturedCount: scanState.capturedCount,
+    likedCount: scanState.likedCount,
+    followedCount: scanState.followedCount,
     status: scanState.status,
     lastError: scanState.lastError,
     bufferedPayloads: scanState.buffer.length
   };
+}
+
+function platformFromUrl(url) {
+  const u = String(url || "").toLowerCase();
+  if (u.includes("tiktok.com")) return "tiktok";
+  if (u.includes("facebook.com")) return "facebook";
+  return "";
 }
 
 async function postRunStatus(status, lastError = "") {
@@ -46,7 +82,7 @@ async function postRunStatus(status, lastError = "") {
       body: JSON.stringify({ status, last_error: lastError })
     });
   } catch (err) {
-    scanState.lastError = String(err && err.message || err);
+    scanState.lastError = String((err && err.message) || err);
   }
 }
 
@@ -59,11 +95,29 @@ async function sendTabCommand(tabId, msg) {
   }
 }
 
+function startCountdown() {
+  if (countdownTimer) clearInterval(countdownTimer);
+  countdownTimer = setInterval(() => {
+    if (!scanState.active || !scanState.endsAt) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+      return;
+    }
+    if (Date.now() >= scanState.endsAt) {
+      stopScrollingAndFinish("done");
+    }
+  }, 1000);
+}
+
 async function stopScrollingAndFinish(status, lastError = "") {
   scanState.active = false;
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
+  }
+  if (countdownTimer) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
   }
   await sendTabCommand(scanState.tabId, { type: "STOP_SCROLL" });
   await flushBuffer();
@@ -84,19 +138,13 @@ async function flushBuffer() {
         raw_payloads: batch
       })
     });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (typeof data.captured_count === "number") {
       scanState.capturedCount = data.captured_count;
     }
-    if (scanState.active && scanState.capturedCount >= scanState.targetPosts) {
-      await stopScrollingAndFinish("done");
-    }
   } catch (err) {
-    scanState.lastError = `ingest failed: ${String(err && err.message || err)}`;
-    // Re-queue up to 20 payloads on transient failure
+    scanState.lastError = `ingest failed: ${String((err && err.message) || err)}`;
     scanState.buffer = batch.concat(scanState.buffer).slice(0, 20);
   } finally {
     flushing = false;
@@ -125,8 +173,84 @@ async function waitForTabReady(tabId, timeoutMs = 20000) {
   return false;
 }
 
-async function openOrReuseFeedTab(platform) {
+async function findSocialTab() {
+  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (activeTab && platformFromUrl(activeTab.url)) {
+    return activeTab;
+  }
+  const socialTabs = await chrome.tabs.query({
+    url: ["https://www.tiktok.com/*", "https://www.facebook.com/*"]
+  });
+  if (!socialTabs.length) return null;
+  socialTabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  return socialTabs[0];
+}
+
+async function syncProfileToServer(platform, profile, styleOverride = "") {
+  if (!platform || !profile || !profile.handle) return profile;
+  try {
+    const res = await fetch(`${scanState.apiBase}/api/profiles/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        platform,
+        handle: profile.handle,
+        display_name: profile.display_name || "",
+        bio: profile.bio || "",
+        style_description: styleOverride || profile.style_description || ""
+      })
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.profile) {
+        return {
+          handle: data.profile.handle || profile.handle,
+          display_name: data.profile.display_name || profile.display_name || "",
+          bio: data.profile.bio || profile.bio || "",
+          style_description: data.profile.style_description || ""
+        };
+      }
+    }
+  } catch (_) {}
+  return profile;
+}
+
+async function detectContext(apiBase) {
+  if (apiBase) scanState.apiBase = apiBase.replace(/\/+$/, "");
+  const tab = await findSocialTab();
+  if (!tab) {
+    return { ok: false, error: "Open a TikTok or Facebook tab first.", state: snapshot() };
+  }
+  const platform = platformFromUrl(tab.url);
+  if (!scanState.active) {
+    scanState.platform = platform;
+    scanState.tabId = tab.id;
+  }
+  const resp = await sendTabCommand(tab.id, { type: "DETECT_PROFILE" });
+  const rawProfile = (resp && resp.profile) || { handle: "", display_name: "", bio: "" };
+  const merged = await syncProfileToServer(platform, rawProfile);
+  if (!scanState.active) {
+    scanState.profile = merged;
+  }
+  return { ok: true, platform, profile: merged, tabId: tab.id, state: snapshot() };
+}
+
+async function openOrReuseFeedTab(platform, preferredTabId = null) {
   const targetUrl = FEED_URLS[platform] || FEED_URLS.tiktok;
+  if (preferredTabId) {
+    const t = await chrome.tabs.get(preferredTabId).catch(() => null);
+    if (t && platformFromUrl(t.url) === platform) {
+      const alreadyFeed =
+        (platform === "tiktok" && t.url.includes("/foryou")) ||
+        (platform === "facebook" && t.url.includes("/reel"));
+      if (alreadyFeed) {
+        await chrome.tabs.update(t.id, { active: true });
+      } else {
+        await chrome.tabs.update(t.id, { url: targetUrl, active: true });
+      }
+      return t.id;
+    }
+  }
   const hostPattern = platform === "facebook" ? "https://www.facebook.com/*" : "https://www.tiktok.com/*";
   const existing = await chrome.tabs.query({ url: hostPattern });
   if (existing.length > 0) {
@@ -137,16 +261,6 @@ async function openOrReuseFeedTab(platform) {
   const created = await chrome.tabs.create({ url: targetUrl, active: true });
   return created.id;
 }
-
-const DASHBOARD_URL = "http://127.0.0.1:8787/";
-const EXTERNAL_COMMANDS = new Set([
-  "PING",
-  "START_SCAN",
-  "STOP_SCAN",
-  "RESUME_SCAN",
-  "FOCUS_TAB",
-  "OPEN_DASHBOARD"
-]);
 
 function trackKeepalivePort(port) {
   if (port.name !== "radar-keepalive") return;
@@ -178,6 +292,23 @@ async function handleCommand(msg) {
     return { ok: true, state: snapshot() };
   }
 
+  if (msg.type === "DETECT_CONTEXT") {
+    return detectContext(msg.apiBase);
+  }
+
+  if (msg.type === "UPDATE_PROFILE_STYLE") {
+    const platform = msg.platform || scanState.platform;
+    const handle = msg.handle || (scanState.profile && scanState.profile.handle) || "";
+    const style = String(msg.style_description || "").trim();
+    if (!platform || !handle) {
+      scanState.profile = { ...scanState.profile, style_description: style };
+      return { ok: true, profile: scanState.profile, state: snapshot() };
+    }
+    const synced = await syncProfileToServer(platform, { ...scanState.profile, handle }, style);
+    scanState.profile = synced;
+    return { ok: true, profile: synced, state: snapshot() };
+  }
+
   if (msg.type === "OPEN_DASHBOARD") {
     return openDashboard();
   }
@@ -186,9 +317,39 @@ async function handleCommand(msg) {
     if (scanState.active) {
       await stopScrollingAndFinish("stopped");
     }
-    const platform = msg.platform === "facebook" ? "facebook" : "tiktok";
-    const apiBase = (msg.apiBase || "http://127.0.0.1:8787").replace(/\/+$/, "");
-    const targetPosts = Math.max(1, Number(msg.targetPosts) || 30);
+
+    const apiBase = (msg.apiBase || DEFAULT_API_BASE).replace(/\/+$/, "");
+    scanState.apiBase = apiBase;
+
+    // Auto-detect platform & profile from active/recent social tab
+    let platform = msg.platform && msg.platform !== "auto" ? msg.platform : "";
+    let preferredTabId = null;
+    let profile = scanState.profile || { handle: "", display_name: "", bio: "", style_description: "" };
+
+    const detected = await detectContext(apiBase);
+    if (detected.ok) {
+      if (!platform) platform = detected.platform;
+      preferredTabId = detected.tabId;
+      profile = detected.profile || profile;
+    }
+    if (!platform) {
+      return {
+        ok: false,
+        error: "No TikTok or Facebook tab detected. Open TikTok or Facebook first.",
+        state: snapshot()
+      };
+    }
+
+    const styleOverride = String(msg.profileStyle || "").trim();
+    if (styleOverride) {
+      profile = { ...profile, style_description: styleOverride };
+      if (profile.handle) {
+        profile = await syncProfileToServer(platform, profile, styleOverride);
+      }
+    }
+
+    const durationSec = Math.max(15, Math.min(10800, Number(msg.durationSec) || 300));
+    const autoEngage = msg.autoEngage !== false;
     const topic = String(msg.topic || "").trim();
 
     let runId = msg.runId || null;
@@ -197,37 +358,52 @@ async function handleCommand(msg) {
         const res = await fetch(`${apiBase}/api/runs`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ platform, topic, target_posts: targetPosts })
+          body: JSON.stringify({
+            platform,
+            account_handle: profile.handle || "",
+            profile_style: profile.style_description || "",
+            topic,
+            duration_sec: durationSec
+          })
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         runId = data && data.run && data.run.id;
         if (!runId) throw new Error("Server did not return run id");
       } catch (err) {
-        const errMsg = `Cannot reach Radar API at ${apiBase}: ${String(err && err.message || err)}`;
+        const errMsg = `Cannot reach Radar API at ${apiBase}: ${String((err && err.message) || err)}`;
         scanState.lastError = errMsg;
         return { ok: false, error: errMsg, state: snapshot() };
       }
     }
 
     scanState.platform = platform;
+    scanState.profile = profile;
     scanState.runId = runId;
-    scanState.apiBase = apiBase;
-    scanState.targetPosts = targetPosts;
+    scanState.durationSec = durationSec;
+    scanState.endsAt = Date.now() + durationSec * 1000;
+    scanState.autoEngage = autoEngage;
     scanState.capturedCount = 0;
+    scanState.likedCount = 0;
+    scanState.followedCount = 0;
     scanState.lastError = "";
     scanState.buffer = [];
     scanState.active = true;
     scanState.status = "running";
 
-    const tabId = await openOrReuseFeedTab(scanState.platform);
+    const tabId = await openOrReuseFeedTab(platform, preferredTabId);
     scanState.tabId = tabId;
     const ready = await waitForTabReady(tabId);
     if (!ready) {
-      await stopScrollingAndFinish("paused_checkpoint", "Feed tab did not become ready. Log in or reload the tab, then click Resume.");
+      await stopScrollingAndFinish(
+        "paused_checkpoint",
+        "Feed tab did not become ready. Log in or reload the tab, then click Resume."
+      );
       return { ok: false, error: scanState.lastError, state: snapshot() };
     }
-    await sendTabCommand(tabId, { type: "START_SCROLL" });
+
+    startCountdown();
+    await sendTabCommand(tabId, { type: "START_SCROLL", autoEngage });
     return { ok: true, state: snapshot() };
   }
 
@@ -241,8 +417,12 @@ async function handleCommand(msg) {
       return { ok: false, error: "No paused scan to resume." };
     }
     scanState.active = true;
+    if (!scanState.endsAt || Date.now() >= scanState.endsAt) {
+      scanState.endsAt = Date.now() + scanState.durationSec * 1000;
+    }
     await postRunStatus("running", "");
-    await sendTabCommand(scanState.tabId, { type: "START_SCROLL" });
+    startCountdown();
+    await sendTabCommand(scanState.tabId, { type: "START_SCROLL", autoEngage: scanState.autoEngage });
     return { ok: true, state: snapshot() };
   }
 
@@ -265,7 +445,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (EXTERNAL_COMMANDS.has(msg.type)) {
     handleCommand(msg)
       .then(sendResponse)
-      .catch((err) => sendResponse({ ok: false, error: String(err && err.message || err) }));
+      .catch((err) => sendResponse({ ok: false, error: String((err && err.message) || err) }));
     return true;
   }
 
@@ -284,6 +464,53 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  if (msg.type === "ASSESS_CURRENT_POST") {
+    if (!scanState.active) {
+      sendResponse({ should_like: false, should_follow: false, score: 0 });
+      return true;
+    }
+    fetch(`${scanState.apiBase}/api/assess`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        run_id: scanState.runId,
+        platform: scanState.platform,
+        profile_handle: (scanState.profile && scanState.profile.handle) || "",
+        style_description: (scanState.profile && scanState.profile.style_description) || "",
+        post: msg.post || {}
+      })
+    })
+      .then((r) => r.json())
+      .then(sendResponse)
+      .catch(() => sendResponse({ should_like: false, should_follow: false, score: 0 }));
+    return true;
+  }
+
+  if (msg.type === "RECORD_INTERACTION") {
+    if (!scanState.runId || !msg.url) return;
+    fetch(`${scanState.apiBase}/api/interactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        run_id: scanState.runId,
+        platform: scanState.platform,
+        url: msg.url,
+        vibe_score: msg.vibe_score,
+        liked: Boolean(msg.liked),
+        followed: Boolean(msg.followed),
+        profile_handle: (scanState.profile && scanState.profile.handle) || ""
+      })
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (typeof data.captured_count === "number") scanState.capturedCount = data.captured_count;
+        if (typeof data.liked_count === "number") scanState.likedCount = data.liked_count;
+        if (typeof data.followed_count === "number") scanState.followedCount = data.followed_count;
+      })
+      .catch(() => {});
+    return;
+  }
+
   if (msg.type === "CHECKPOINT_DETECTED") {
     if (!scanState.active) return;
     stopScrollingAndFinish("paused_checkpoint", `Checkpoint detected at ${msg.url || "social tab"}`);
@@ -296,6 +523,6 @@ chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
   if (!msg || !msg.type) return;
   handleCommand(msg)
     .then(sendResponse)
-    .catch((err) => sendResponse({ ok: false, error: String(err && err.message || err) }));
+    .catch((err) => sendResponse({ ok: false, error: String((err && err.message) || err) }));
   return true;
 });

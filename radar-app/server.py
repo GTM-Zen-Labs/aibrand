@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sys
 import threading
@@ -31,9 +32,66 @@ for _p in (str(REPO_ROOT), str(TOOLS_DIR)):
 
 from loop.viral_analyzer.collect.facebook.cdp_reels import extract_reels_from_graphql
 from loop.viral_analyzer.collect.tiktok.cdp_feed import extract_videos_from_payload
+from loop.viral_analyzer.research.inflow.warmup import score_reels_vibe
 
 DEFAULT_DSN = "postgresql://radar:radar@127.0.0.1:5433/radar"
 VALID_STATUSES = {"running", "paused_checkpoint", "done", "stopped"}
+LIKE_THRESHOLD = 1.5
+FOLLOW_THRESHOLD = 2.1
+_WORD_RE = re.compile(r"[\w\u00C0-\u1EF9]{2,}", re.UNICODE)
+_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "have",
+    "your", "about", "like", "follow", "video", "reels", "tiktok", "facebook",
+    "của", "và", "là", "cho", "các", "những", "với", "trong", "một", "này",
+}
+
+
+def _assess_post(post: Dict[str, Any], style_description: str) -> Dict[str, Any]:
+    style = (style_description or "").strip()
+    if not style:
+        return {
+            "score": 0.0,
+            "should_like": False,
+            "should_follow": False,
+            "method": "no_style",
+        }
+
+    score: Optional[float] = None
+    method = "keyword_fallback"
+    try:
+        scored = score_reels_vibe([post], style, timeout=15.0)
+        if scored and float(scored[0].get("score", -1.0)) >= 0.0:
+            score = round(float(scored[0]["score"]), 2)
+            method = "vibe_ai"
+    except Exception:
+        score = None
+
+    if score is None:
+        # ponytail: heuristic fallback when no LLM key is configured; upgrade when TYPESAFE_API_KEY is set
+        style_tokens = {
+            tok.lower() for tok in _WORD_RE.findall(style)
+            if tok.lower() not in _STOPWORDS
+        }
+        haystack = " ".join([
+            str(post.get("caption") or ""),
+            str(post.get("author_name") or ""),
+            str(post.get("author_handle") or ""),
+            str(post.get("audio_title") or ""),
+            " ".join(str(t) for t in (post.get("hashtags") or [])),
+        ]).lower()
+        hay_tokens = set(_WORD_RE.findall(haystack))
+        matches = len(style_tokens & hay_tokens)
+        if matches == 0 and style_tokens:
+            matches = sum(1 for tok in style_tokens if len(tok) >= 4 and tok in haystack)
+        score = min(3.0, round(matches * 1.1, 2))
+        method = "keyword_fallback"
+
+    return {
+        "score": score,
+        "should_like": score >= LIKE_THRESHOLD,
+        "should_follow": score >= FOLLOW_THRESHOLD,
+        "method": method,
+    }
 
 
 def _load_dotenv(path: Path) -> None:
@@ -323,7 +381,9 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                         cur.execute(
                             """
                             SELECT id, platform, account_handle, topic, status,
-                                   target_posts, captured_count, last_error, created_at, updated_at
+                                   target_posts, duration_sec, ends_at, profile_style,
+                                   captured_count, liked_count, followed_count,
+                                   last_error, created_at, updated_at
                             FROM scan_runs
                             ORDER BY created_at DESC
                             LIMIT 50
@@ -331,6 +391,21 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                         )
                         runs = [_row_json(r) for r in cur.fetchall()]
                 self._send_json(200, {"runs": runs})
+                return
+
+            if path == "/api/profiles":
+                with pool.connection() as conn:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute(
+                            """
+                            SELECT platform, handle, display_name, bio, style_description, updated_at
+                            FROM profiles
+                            ORDER BY updated_at DESC
+                            LIMIT 50
+                            """
+                        )
+                        profiles = [_row_json(r) for r in cur.fetchall()]
+                self._send_json(200, {"profiles": profiles})
                 return
 
             if path == "/api/posts":
@@ -360,7 +435,8 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                                 p.url, p.video_id, p.platform, p.author_handle, p.author_name,
                                 p.author_url, p.author_followers, p.caption, p.views, p.likes,
                                 p.comments, p.shares, p.duration_sec, p.audio_title, p.hashtags,
-                                p.published_at, p.first_seen_at, p.last_seen_at, p.last_run_id,
+                                p.published_at, p.vibe_score, p.liked, p.followed,
+                                p.assessed_for_profile, p.first_seen_at, p.last_seen_at, p.last_run_id,
                                 c.median_views AS creator_median_views,
                                 c.post_count AS creator_post_count,
                                 CASE
@@ -399,7 +475,12 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                     self._send_json(400, {"error": "platform must be tiktok or facebook"})
                     return
                 topic = str(body.get("topic") or "").strip()
-                account_handle = str(body.get("account_handle") or "").strip()
+                account_handle = str(body.get("account_handle") or "").strip().lstrip("@")
+                profile_style = str(body.get("profile_style") or "").strip()
+                try:
+                    duration_sec = max(15, min(10800, int(body.get("duration_sec") or 300)))
+                except (TypeError, ValueError):
+                    duration_sec = 300
                 try:
                     target_posts = max(1, min(1000, int(body.get("target_posts") or 50)))
                 except (TypeError, ValueError):
@@ -408,18 +489,141 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                 run_id = f"{ts}_{platform}_{secrets.token_hex(2)}"
                 with pool.connection() as conn:
                     with conn.cursor(row_factory=dict_row) as cur:
+                        if not profile_style and account_handle:
+                            cur.execute(
+                                "SELECT style_description FROM profiles WHERE platform = %s AND handle = %s",
+                                (platform, account_handle),
+                            )
+                            prow = cur.fetchone()
+                            if prow and prow.get("style_description"):
+                                profile_style = str(prow["style_description"])
                         cur.execute(
                             """
-                            INSERT INTO scan_runs (id, platform, account_handle, topic, status, target_posts)
-                            VALUES (%s, %s, %s, %s, 'running', %s)
+                            INSERT INTO scan_runs (
+                                id, platform, account_handle, topic, status,
+                                target_posts, duration_sec, ends_at, profile_style
+                            )
+                            VALUES (
+                                %s, %s, %s, %s, 'running',
+                                %s, %s, NOW() + make_interval(secs => %s), %s
+                            )
                             RETURNING id, platform, account_handle, topic, status,
-                                      target_posts, captured_count, last_error, created_at, updated_at
+                                      target_posts, duration_sec, ends_at, profile_style,
+                                      captured_count, liked_count, followed_count,
+                                      last_error, created_at, updated_at
                             """,
-                            (run_id, platform, account_handle, topic, target_posts),
+                            (run_id, platform, account_handle, topic, target_posts, duration_sec, duration_sec, profile_style),
                         )
                         row = _row_json(cur.fetchone())
                     conn.commit()
                 self._send_json(201, {"run": row})
+                return
+
+            if path == "/api/profiles/sync":
+                platform = str(body.get("platform") or "").strip().lower()
+                handle = str(body.get("handle") or "").strip().lstrip("@")
+                if platform not in ("tiktok", "facebook") or not handle:
+                    self._send_json(400, {"error": "platform (tiktok|facebook) and handle are required"})
+                    return
+                display_name = str(body.get("display_name") or "").strip()
+                bio = str(body.get("bio") or "").strip()
+                style_desc = str(body.get("style_description") or "").strip()
+                with pool.connection() as conn:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO profiles (platform, handle, display_name, bio, style_description, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, NOW())
+                            ON CONFLICT (platform, handle) DO UPDATE SET
+                                display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE profiles.display_name END,
+                                bio = CASE WHEN EXCLUDED.bio <> '' THEN EXCLUDED.bio ELSE profiles.bio END,
+                                style_description = CASE
+                                    WHEN EXCLUDED.style_description <> '' THEN EXCLUDED.style_description
+                                    WHEN profiles.style_description <> '' THEN profiles.style_description
+                                    WHEN EXCLUDED.bio <> '' THEN EXCLUDED.bio
+                                    ELSE ''
+                                END,
+                                updated_at = NOW()
+                            RETURNING platform, handle, display_name, bio, style_description, updated_at
+                            """,
+                            (platform, handle, display_name, bio, style_desc or bio),
+                        )
+                        row = _row_json(cur.fetchone())
+                    conn.commit()
+                self._send_json(200, {"profile": row})
+                return
+
+            if path == "/api/assess":
+                platform = str(body.get("platform") or "tiktok").strip().lower()
+                profile_handle = str(body.get("profile_handle") or "").strip().lstrip("@")
+                style_desc = str(body.get("style_description") or "").strip()
+                post = body.get("post") if isinstance(body.get("post"), dict) else {}
+                if not style_desc and profile_handle:
+                    with pool.connection() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT style_description FROM profiles WHERE platform = %s AND handle = %s",
+                                (platform, profile_handle),
+                            )
+                            prow = cur.fetchone()
+                            if prow and prow[0]:
+                                style_desc = str(prow[0])
+                result = _assess_post(post, style_desc)
+                self._send_json(200, {**result, "style_description": style_desc})
+                return
+
+            if path == "/api/interactions":
+                run_id = str(body.get("run_id") or "").strip()
+                platform = str(body.get("platform") or "tiktok").strip().lower()
+                url = str(body.get("url") or "").strip()
+                profile_handle = str(body.get("profile_handle") or "").strip().lstrip("@")
+                liked = bool(body.get("liked"))
+                followed = bool(body.get("followed"))
+                vibe_score = body.get("vibe_score")
+                score_val = float(vibe_score) if vibe_score is not None else None
+                if not run_id or not url:
+                    self._send_json(400, {"error": "run_id and url are required"})
+                    return
+                with pool.connection() as conn:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO posts (
+                                url, platform, vibe_score, liked, followed, assessed_for_profile, last_run_id, last_seen_at
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
+                            ON CONFLICT (url) DO UPDATE SET
+                                vibe_score = COALESCE(EXCLUDED.vibe_score, posts.vibe_score),
+                                liked = posts.liked OR EXCLUDED.liked,
+                                followed = posts.followed OR EXCLUDED.followed,
+                                assessed_for_profile = CASE
+                                    WHEN EXCLUDED.assessed_for_profile <> '' THEN EXCLUDED.assessed_for_profile
+                                    ELSE posts.assessed_for_profile
+                                END,
+                                last_seen_at = NOW(),
+                                last_run_id = EXCLUDED.last_run_id
+                            """,
+                            (url, platform, score_val, liked, followed, profile_handle, run_id),
+                        )
+                        cur.execute(
+                            """
+                            UPDATE scan_runs
+                            SET liked_count = (SELECT COUNT(*) FROM posts WHERE last_run_id = %s AND liked = TRUE),
+                                followed_count = (SELECT COUNT(*) FROM posts WHERE last_run_id = %s AND followed = TRUE),
+                                captured_count = (SELECT COUNT(*) FROM posts WHERE last_run_id = %s),
+                                updated_at = NOW()
+                            WHERE id = %s
+                            RETURNING captured_count, liked_count, followed_count
+                            """,
+                            (run_id, run_id, run_id, run_id),
+                        )
+                        cnt = cur.fetchone() or {"captured_count": 0, "liked_count": 0, "followed_count": 0}
+                    conn.commit()
+                self._send_json(200, {
+                    "ok": True,
+                    "captured_count": int(cnt["captured_count"]),
+                    "liked_count": int(cnt["liked_count"]),
+                    "followed_count": int(cnt["followed_count"]),
+                })
                 return
 
             if path.startswith("/api/runs/") and path.endswith("/status"):
@@ -437,7 +641,9 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                             SET status = %s, last_error = %s, updated_at = NOW()
                             WHERE id = %s
                             RETURNING id, platform, account_handle, topic, status,
-                                      target_posts, captured_count, last_error, created_at, updated_at
+                                      target_posts, duration_sec, ends_at, profile_style,
+                                      captured_count, liked_count, followed_count,
+                                      last_error, created_at, updated_at
                             """,
                             (status, last_error, run_id),
                         )
@@ -502,12 +708,45 @@ def run_check() -> int:
         st, health = _http_json(f"{base}/api/health")
         assert st == 200 and health.get("ok") is True, f"health failed: {health}"
 
-        st, tt_run_res = _http_json(f"{base}/api/runs", "POST", {"platform": "tiktok", "topic": "check", "target_posts": 10})
-        assert st == 201
+        st, prof_res = _http_json(
+            f"{base}/api/profiles/sync",
+            "POST",
+            {
+                "platform": "tiktok",
+                "handle": "__radar_check_profile__",
+                "display_name": "Check Profile",
+                "bio": "AI tools automation radar",
+                "style_description": "AI tools automation radar",
+            },
+        )
+        assert st == 200 and prof_res["profile"]["handle"] == "__radar_check_profile__", f"profile sync failed: {prof_res}"
+
+        st, tt_run_res = _http_json(
+            f"{base}/api/runs",
+            "POST",
+            {
+                "platform": "tiktok",
+                "account_handle": "__radar_check_profile__",
+                "topic": "check",
+                "duration_sec": 120,
+            },
+        )
+        assert st == 201 and tt_run_res["run"]["duration_sec"] == 120 and tt_run_res["run"]["ends_at"], f"tt run failed: {tt_run_res}"
         tt_run_id = tt_run_res["run"]["id"]
         created_runs.append(tt_run_id)
 
-        st, fb_run_res = _http_json(f"{base}/api/runs", "POST", {"platform": "facebook", "topic": "check", "target_posts": 10})
+        st, assess_res = _http_json(
+            f"{base}/api/assess",
+            "POST",
+            {
+                "platform": "tiktok",
+                "profile_handle": "__radar_check_profile__",
+                "post": {"caption": "Best AI tools and automation workflow #ai #tools", "author_name": "Tester"},
+            },
+        )
+        assert st == 200 and assess_res["should_like"] is True and assess_res["score"] >= 1.5, f"assess failed: {assess_res}"
+
+        st, fb_run_res = _http_json(f"{base}/api/runs", "POST", {"platform": "facebook", "topic": "check", "duration_sec": 60})
         assert st == 201
         fb_run_id = fb_run_res["run"]["id"]
         created_runs.append(fb_run_id)
@@ -563,6 +802,21 @@ def run_check() -> int:
         if fp0.get("author_handle"):
             created_creators.append(("facebook", fp0["author_handle"]))
 
+        st, inter_res = _http_json(
+            f"{base}/api/interactions",
+            "POST",
+            {
+                "run_id": tt_run_id,
+                "platform": "tiktok",
+                "url": p0["url"],
+                "vibe_score": assess_res["score"],
+                "liked": True,
+                "followed": True,
+                "profile_handle": "__radar_check_profile__",
+            },
+        )
+        assert st == 200 and inter_res["liked_count"] == 1 and inter_res["followed_count"] == 1, f"interaction failed: {inter_res}"
+
         st, stat_res = _http_json(f"{base}/api/runs/{tt_run_id}/status", "POST", {"status": "done"})
         assert st == 200 and stat_res["run"]["status"] == "done", f"status update failed: {stat_res}"
 
@@ -570,6 +824,10 @@ def run_check() -> int:
             "ok": True,
             "tiktok_views_after_dedupe": p0["views"],
             "tiktok_outlier_ratio": p0["outlier_ratio"],
+            "assess_score": assess_res["score"],
+            "assess_method": assess_res["method"],
+            "liked_count": inter_res["liked_count"],
+            "followed_count": inter_res["followed_count"],
             "facebook_parsed": fb_ing["parsed"],
             "db": "postgres",
         }))
@@ -581,6 +839,7 @@ def run_check() -> int:
                     cur.execute("DELETE FROM posts WHERE url = %s", (u,))
                 for plat, handle in created_creators:
                     cur.execute("DELETE FROM creators WHERE platform = %s AND handle = %s", (plat, handle))
+                cur.execute("DELETE FROM profiles WHERE platform = 'tiktok' AND handle = '__radar_check_profile__'")
                 for rid in created_runs:
                     cur.execute("DELETE FROM scan_runs WHERE id = %s", (rid,))
             conn.commit()

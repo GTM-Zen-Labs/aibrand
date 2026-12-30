@@ -128,17 +128,22 @@
 
 <main>
   <section class="card controls">
-    <label>Platform
-      <select id="platform">
-        <option value="tiktok">TikTok ForYou</option>
-        <option value="facebook">Facebook Reels</option>
-      </select>
+    <div style="display:flex;flex-direction:column;gap:4px">
+      <span style="font-size:12px;color:var(--muted)">Detected Tab &amp; Profile</span>
+      <div style="display:flex;align-items:center;gap:8px">
+        <span id="detectedPill" class="pill">Auto-detect pending</span>
+        <button id="btnDetect" type="button" style="padding:5px 9px;font-size:12px">↻ Detect</button>
+      </div>
+    </div>
+    <label>Profile Style (for Like &amp; Follow)
+      <input id="profileStyle" type="text" placeholder="e.g. AI tools, coding automation" style="width:260px" />
     </label>
-    <label>Topic / Tag
-      <input id="topic" type="text" placeholder="e.g. ai tools" style="width:180px" />
+    <label>Duration (min)
+      <input id="durationMin" type="number" min="0.5" max="180" step="0.5" value="5" style="width:92px" />
     </label>
-    <label>Target Posts
-      <input id="targetPosts" type="number" min="1" max="500" value="30" style="width:96px" />
+    <label style="flex-direction:row;align-items:center;gap:6px;padding-bottom:7px;color:var(--text);cursor:pointer">
+      <input id="autoEngage" type="checkbox" checked />
+      Auto Like &amp; Follow
     </label>
     <div class="actions">
       <button id="btnStart" class="btn-primary" type="button">Start Scan</button>
@@ -156,8 +161,9 @@
 
   <section class="kpis">
     <div class="card kpi"><div class="k">Run Status</div><div class="v" id="kpiStatus">idle</div></div>
+    <div class="card kpi"><div class="k">Time Left</div><div class="v" id="kpiTimer">00:00</div></div>
     <div class="card kpi"><div class="k">Captured Posts</div><div class="v" id="kpiCaptured">0</div></div>
-    <div class="card kpi"><div class="k">Unique Creators</div><div class="v" id="kpiCreators">0</div></div>
+    <div class="card kpi"><div class="k">Liked / Followed</div><div class="v" id="kpiEngage">0 / 0</div></div>
     <div class="card kpi"><div class="k">Top Outlier×</div><div class="v" id="kpiOutlier">—</div></div>
   </section>
 
@@ -179,6 +185,8 @@
             <th>Platform</th>
             <th>Author</th>
             <th>Caption</th>
+            <th class="num">Score</th>
+            <th>Actions</th>
             <th class="num">Views</th>
             <th class="num">Likes</th>
             <th class="num">Comments</th>
@@ -188,7 +196,7 @@
           </tr>
         </thead>
         <tbody id="postsBody">
-          <tr><td colspan="9" class="empty">No posts in database yet. Start a scan to populate Postgres.</td></tr>
+          <tr><td colspan="11" class="empty">No posts in database yet. Start a scan to populate Postgres.</td></tr>
         </tbody>
       </table>
     </div>
@@ -302,11 +310,26 @@ async function pingExtension() {
   }
 }
 
+function fmtTimer(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
 function syncFromExtState(st) {
   if (!st) return;
   el("btnStop").disabled = !st.active;
   if (st.runId) activeRunId = st.runId;
   if (st.status) el("kpiStatus").textContent = st.status;
+  if (st.platform) {
+    const h = st.profile && st.profile.handle ? ` · @${st.profile.handle}` : "";
+    el("detectedPill").textContent = `${st.platform.toUpperCase()}${h}`;
+    el("detectedPill").className = "pill ok";
+  }
+  if (st.profile && st.profile.style_description && !el("profileStyle").value.trim()) {
+    el("profileStyle").value = st.profile.style_description;
+  }
+  el("kpiTimer").textContent = st.active ? fmtTimer(st.remainingSec) : "00:00";
+  el("kpiEngage").textContent = `${st.likedCount || 0} / ${st.followedCount || 0}`;
   const banner = el("checkpointBanner");
   if (st.status === "paused_checkpoint") {
     banner.classList.add("show");
@@ -316,6 +339,16 @@ function syncFromExtState(st) {
   }
   if (st.active) {
     startPolling();
+  }
+}
+
+async function detectContext() {
+  try {
+    const res = await extSend({ type: "DETECT_CONTEXT", apiBase: API_BASE });
+    syncFromExtState(res.state);
+    if (!res.ok) setMsg(res.error || "Could not detect social tab.");
+  } catch (err) {
+    setMsg(`Detect failed: ${err.message}`);
   }
 }
 
@@ -343,7 +376,9 @@ async function loadRuns(selectId = null) {
   const sel = el("runSelect");
   const prev = selectId !== null ? selectId : sel.value;
   sel.innerHTML = `<option value="">All runs</option>` + runs.map((r) => {
-    const label = `${r.id} · ${r.platform} · ${r.status} (${r.captured_count}/${r.target_posts})`;
+    const mins = r.duration_sec ? `${Math.round(r.duration_sec / 60)}m` : "";
+    const prof = r.account_handle ? ` @${r.account_handle}` : "";
+    const label = `${r.id} · ${r.platform}${prof} · ${r.status} · ${mins} (${r.captured_count} posts, ${r.liked_count || 0}♥/${r.followed_count || 0}+)`;
     return `<option value="${r.id}">${label}</option>`;
   }).join("");
   if (prev && runs.some((r) => r.id === prev)) sel.value = prev;
@@ -351,6 +386,13 @@ async function loadRuns(selectId = null) {
   const currentRun = runs.find((r) => r.id === (sel.value || activeRunId));
   if (currentRun) {
     el("kpiStatus").textContent = currentRun.status;
+    el("kpiEngage").textContent = `${currentRun.liked_count || 0} / ${currentRun.followed_count || 0}`;
+    if (currentRun.status === "running" && currentRun.ends_at) {
+      const left = Math.max(0, Math.ceil((new Date(currentRun.ends_at).getTime() - Date.now()) / 1000));
+      el("kpiTimer").textContent = fmtTimer(left);
+    } else {
+      el("kpiTimer").textContent = "00:00";
+    }
     el("btnStop").disabled = currentRun.status !== "running";
     if (currentRun.status === "paused_checkpoint") {
       el("checkpointBanner").classList.add("show");
@@ -369,14 +411,12 @@ async function loadPosts() {
   const posts = data.posts || [];
 
   el("kpiCaptured").textContent = String(posts.length);
-  const creators = new Set(posts.map((p) => `${p.platform}:${p.author_handle}`).filter((k) => !k.endsWith(":")));
-  el("kpiCreators").textContent = String(creators.size);
   const ratios = posts.map((p) => Number(p.outlier_ratio)).filter((v) => Number.isFinite(v) && v > 0);
   el("kpiOutlier").textContent = ratios.length ? `${Math.max(...ratios).toFixed(2)}×` : "—";
 
   const tbody = el("postsBody");
   if (!posts.length) {
-    tbody.innerHTML = `<tr><td colspan="9" class="empty">No posts found for this selection.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="11" class="empty">No posts found for this selection.</td></tr>`;
     return;
   }
   tbody.innerHTML = posts.map((p) => {
@@ -384,10 +424,14 @@ async function loadPosts() {
     const author = p.author_handle ? `@${p.author_handle}` : (p.author_name || "—");
     const cap = (p.caption || "").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const ratio = p.outlier_ratio != null ? `${Number(p.outlier_ratio).toFixed(2)}×` : "—";
+    const score = p.vibe_score != null ? Number(p.vibe_score).toFixed(1) : "—";
+    const acts = [p.liked ? "♥" : "", p.followed ? "+F" : ""].filter(Boolean).join(" ") || "—";
     return `<tr>
       <td><span class="badge ${badgeCls}">${p.platform}</span></td>
       <td>${author}</td>
       <td class="caption" title="${cap}">${cap || "—"}</td>
+      <td class="num">${score}</td>
+      <td>${acts}</td>
       <td class="num">${fmtNum(p.views)}</td>
       <td class="num">${fmtNum(p.likes)}</td>
       <td class="num">${fmtNum(p.comments)}</td>
@@ -411,6 +455,7 @@ function startPolling() {
 }
 
 el("btnPing").addEventListener("click", pingExtension);
+el("btnDetect").addEventListener("click", detectContext);
 el("btnRefresh").addEventListener("click", async () => {
   await loadRuns();
   await loadPosts();
@@ -420,30 +465,24 @@ el("runSelect").addEventListener("change", loadPosts);
 el("btnStart").addEventListener("click", async () => {
   const ok = await pingExtension();
   if (!ok) return;
-  const platform = el("platform").value;
-  const topic = el("topic").value.trim();
-  const targetPosts = Number(el("targetPosts").value) || 30;
+  const durationSec = Math.round((Number(el("durationMin").value) || 5) * 60);
+  const autoEngage = el("autoEngage").checked;
+  const profileStyle = el("profileStyle").value.trim();
   try {
-    const runRes = await fetch(`${API_BASE}/api/runs`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ platform, topic, target_posts: targetPosts })
-    });
-    const runData = await runRes.json();
-    if (!runRes.ok) throw new Error(runData.error || "Failed to create run");
-    activeRunId = runData.run.id;
-    setMsg(`Starting ${platform} scan (${activeRunId})…`);
+    setMsg(`Starting auto-detected scan (${Math.round(durationSec / 60)}m)…`);
     const extRes = await extSend({
       type: "START_SCAN",
-      runId: activeRunId,
-      platform,
-      targetPosts,
+      platform: "auto",
+      durationSec,
+      autoEngage,
+      profileStyle,
       apiBase: API_BASE
     });
     if (!extRes.ok) {
-      setMsg(`Scan paused: ${extRes.error}`);
+      setMsg(`Scan error: ${extRes.error}`);
     } else {
-      setMsg(`Scanning ${platform}…`);
+      activeRunId = extRes.state && extRes.state.runId;
+      setMsg(`Scanning ${extRes.state.platform}…`);
     }
     syncFromExtState(extRes.state);
     await loadRuns(activeRunId);
