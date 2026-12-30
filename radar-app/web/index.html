@@ -111,13 +111,60 @@
   .badge { font-size: 11px; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--border); color: var(--muted); }
   .badge.tt { color: var(--accent); border-color: #2f7d61; }
   .badge.fb { color: var(--sky); border-color: #35588c; }
-  .status-msg { font-size: 12px; color: var(--muted); }
   .empty { text-align: center; padding: 28px; color: var(--muted); }
+  .view-tabs { display: inline-flex; gap: 6px; }
+  .view-tabs button.active { background: #173a2f; border-color: #2f7d61; color: var(--accent); }
+  .frames-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 12px;
+  }
+  .frame-card {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .frame-card img, .frame-placeholder {
+    width: 100%;
+    aspect-ratio: 9 / 16;
+    object-fit: cover;
+    border-radius: 6px;
+    display: block;
+    background: #090c12;
+  }
+  .frame-placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    color: var(--muted);
+    border: 1px dashed var(--border);
+  }
+  .frame-cap {
+    font-size: 12px;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .frame-meta {
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: auto;
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>Radar App <span>PostgreSQL · MV3 Extension</span></h1>
+  <h1>Radar App</h1>
   <div class="ext-bar">
     <input id="extId" type="text" placeholder="Chrome Extension ID" style="width:270px" />
     <button id="btnPing" type="button">Connect / Ping</button>
@@ -171,14 +218,19 @@
     <div class="table-head">
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <strong style="font-size:14px">Captured Posts</strong>
-        <select id="runSelect" style="min-width:260px">
+        <div class="view-tabs">
+          <button id="tabLiked" type="button" class="active">Liked</button>
+          <button id="tabFrames" type="button">Frame Grid</button>
+          <button id="tabOffTopic" type="button">Off-topic</button>
+          <button id="tabFollowed" type="button">Followed</button>
+        </div>
+        <select id="runSelect" style="width:190px;max-width:220px">
           <option value="">All runs</option>
         </select>
         <button id="btnRefresh" type="button">Refresh</button>
       </div>
-      <span id="statusMsg" class="status-msg">Ready.</span>
     </div>
-    <div class="table-wrap">
+    <div id="tableWrap" class="table-wrap">
       <table>
         <thead>
           <tr>
@@ -200,6 +252,7 @@
         </tbody>
       </table>
     </div>
+    <div id="framesGrid" class="frames-grid" style="display:none"></div>
   </section>
 </main>
 
@@ -221,7 +274,7 @@ function fmtNum(n) {
 }
 
 function setMsg(text) {
-  el("statusMsg").textContent = text;
+  console.debug("[radar]", text);
 }
 
 let bridgeReady = false;
@@ -321,7 +374,8 @@ function syncFromExtState(st) {
   if (st.runId) activeRunId = st.runId;
   if (st.status) el("kpiStatus").textContent = st.status;
   if (st.platform) {
-    const h = st.profile && st.profile.handle ? ` · @${st.profile.handle}` : "";
+    const fCount = Number((st.profile && (st.profile.following_count || (st.profile.following && st.profile.following.length))) || 0);
+    const h = st.profile && st.profile.handle ? ` · @${st.profile.handle}${fCount > 0 ? ` (${fCount} following)` : ""}` : "";
     el("detectedPill").textContent = `${st.platform.toUpperCase()}${h}`;
     el("detectedPill").className = "pill ok";
   }
@@ -376,10 +430,11 @@ async function loadRuns(selectId = null) {
   const sel = el("runSelect");
   const prev = selectId !== null ? selectId : sel.value;
   sel.innerHTML = `<option value="">All runs</option>` + runs.map((r) => {
+    const plat = r.platform === "facebook" ? "FB" : "TT";
     const mins = r.duration_sec ? `${Math.round(r.duration_sec / 60)}m` : "";
-    const prof = r.account_handle ? ` @${r.account_handle}` : "";
-    const label = `${r.id} · ${r.platform}${prof} · ${r.status} · ${mins} (${r.captured_count} posts, ${r.liked_count || 0}♥/${r.followed_count || 0}+)`;
-    return `<option value="${r.id}">${label}</option>`;
+    const prof = r.account_handle ? `@${r.account_handle}` : r.status;
+    const label = `${plat} · ${prof} · ${mins} (${r.captured_count})`;
+    return `<option value="${r.id}" title="${r.id} · ${r.status}">${label}</option>`;
   }).join("");
   if (prev && runs.some((r) => r.id === prev)) sel.value = prev;
 
@@ -403,23 +458,14 @@ async function loadRuns(selectId = null) {
   }
 }
 
-async function loadPosts() {
-  const runId = el("runSelect").value;
-  const url = runId ? `${API_BASE}/api/posts?run_id=${encodeURIComponent(runId)}` : `${API_BASE}/api/posts`;
-  const res = await fetch(url);
-  const data = await res.json();
-  const posts = data.posts || [];
+let viewMode = "liked";
+let lastPosts = [];
 
-  el("kpiCaptured").textContent = String(posts.length);
-  const ratios = posts.map((p) => Number(p.outlier_ratio)).filter((v) => Number.isFinite(v) && v > 0);
-  el("kpiOutlier").textContent = ratios.length ? `${Math.max(...ratios).toFixed(2)}×` : "—";
-
-  const tbody = el("postsBody");
+function renderTableRows(posts, emptyMsg) {
   if (!posts.length) {
-    tbody.innerHTML = `<tr><td colspan="11" class="empty">No posts found for this selection.</td></tr>`;
-    return;
+    return `<tr><td colspan="11" class="empty">${emptyMsg}</td></tr>`;
   }
-  tbody.innerHTML = posts.map((p) => {
+  return posts.map((p) => {
     const badgeCls = p.platform === "facebook" ? "fb" : "tt";
     const author = p.author_handle ? `@${p.author_handle}` : (p.author_name || "—");
     const cap = (p.caption || "").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -442,6 +488,70 @@ async function loadPosts() {
   }).join("");
 }
 
+function renderPosts(posts) {
+  lastPosts = posts;
+  const likedPosts = posts.filter((p) => Boolean(p.liked));
+  const followedPosts = posts.filter((p) => Boolean(p.followed));
+  const offTopicPosts = posts.filter((p) => !p.liked && !p.followed);
+  const framePosts = posts.filter((p) => p.frame_data_url && p.frame_data_url.startsWith("data:image/"));
+
+  el("tabLiked").textContent = `Liked (${likedPosts.length})`;
+  el("tabFrames").textContent = `Frame Grid (${framePosts.length})`;
+  el("tabOffTopic").textContent = `Off-topic (${offTopicPosts.length})`;
+  el("tabFollowed").textContent = `Followed (${followedPosts.length})`;
+
+  el("tabLiked").className = viewMode === "liked" ? "active" : "";
+  el("tabFrames").className = viewMode === "frames" ? "active" : "";
+  el("tabOffTopic").className = viewMode === "off_topic" ? "active" : "";
+  el("tabFollowed").className = viewMode === "followed" ? "active" : "";
+
+  const isGrid = viewMode === "frames";
+  el("tableWrap").style.display = isGrid ? "none" : "block";
+  el("framesGrid").style.display = isGrid ? "grid" : "none";
+
+  if (viewMode === "liked") {
+    el("postsBody").innerHTML = renderTableRows(likedPosts, "No liked posts yet.");
+  } else if (viewMode === "off_topic") {
+    el("postsBody").innerHTML = renderTableRows(offTopicPosts, "No off-topic posts logged yet.");
+  } else if (viewMode === "followed") {
+    el("postsBody").innerHTML = renderTableRows(followedPosts, "No followed creators yet.");
+  } else {
+    el("framesGrid").innerHTML = framePosts.length
+      ? framePosts.map((p) => {
+          const badgeCls = p.platform === "facebook" ? "fb" : "tt";
+          const author = p.author_handle ? `@${p.author_handle}` : (p.author_name || "—");
+          const cap = (p.caption || "").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+          const score = p.vibe_score != null ? Number(p.vibe_score).toFixed(1) : "—";
+          return `<div class="frame-card">
+            <a href="${p.url}" target="_blank" rel="noopener"><img src="${p.frame_data_url}" alt="3s frame" loading="lazy" /></a>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <span class="badge ${badgeCls}">${score}</span>
+              <span style="font-size:11px;color:var(--muted)">${author}</span>
+            </div>
+            <div class="frame-cap" title="${cap}">${cap || "—"}</div>
+            <div class="frame-meta">
+              <span>👁 ${fmtNum(p.views)} · ♥ ${fmtNum(p.likes)}</span>
+              <a href="${p.url}" target="_blank" rel="noopener">Open</a>
+            </div>
+          </div>`;
+        }).join("")
+      : `<div class="empty" style="grid-column:1/-1">No 3s frames captured yet.</div>`;
+  }
+}
+
+async function loadPosts() {
+  const runId = el("runSelect").value;
+  const url = runId ? `${API_BASE}/api/posts?run_id=${encodeURIComponent(runId)}` : `${API_BASE}/api/posts`;
+  const res = await fetch(url);
+  const data = await res.json();
+  const posts = data.posts || [];
+
+  el("kpiCaptured").textContent = String(posts.length);
+  const ratios = posts.map((p) => Number(p.outlier_ratio)).filter((v) => Number.isFinite(v) && v > 0);
+  el("kpiOutlier").textContent = ratios.length ? `${Math.max(...ratios).toFixed(2)}×` : "—";
+  renderPosts(posts);
+}
+
 function startPolling() {
   if (pollTimer) return;
   pollTimer = setInterval(async () => {
@@ -456,6 +566,10 @@ function startPolling() {
 
 el("btnPing").addEventListener("click", pingExtension);
 el("btnDetect").addEventListener("click", detectContext);
+el("tabLiked").addEventListener("click", () => { viewMode = "liked"; renderPosts(lastPosts); });
+el("tabFrames").addEventListener("click", () => { viewMode = "frames"; renderPosts(lastPosts); });
+el("tabOffTopic").addEventListener("click", () => { viewMode = "off_topic"; renderPosts(lastPosts); });
+el("tabFollowed").addEventListener("click", () => { viewMode = "followed"; renderPosts(lastPosts); });
 el("btnRefresh").addEventListener("click", async () => {
   await loadRuns();
   await loadPosts();

@@ -46,6 +46,48 @@ _STOPWORDS = {
 }
 
 
+def _normalize_following(raw: Any) -> List[Dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            handle = item.strip().lstrip("@")
+            name = ""
+            signature = ""
+        elif isinstance(item, dict):
+            handle = str(item.get("handle") or item.get("uniqueId") or "").strip().lstrip("@")
+            name = str(item.get("name") or item.get("nickname") or "").strip()[:80]
+            signature = str(item.get("signature") or item.get("bio") or "").strip().replace("\n", " ")[:120]
+        else:
+            continue
+        key = handle.lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append({"handle": handle, "name": name, "signature": signature})
+        if len(out) >= 40:
+            break
+    return out
+
+
+def _derive_style_from_following(bio: str, following: Sequence[Dict[str, str]]) -> str:
+    parts: List[str] = []
+    if bio.strip():
+        parts.append(f"Bio: {bio.strip()[:160]}")
+    if following:
+        creator_bits: List[str] = []
+        for f in following[:20]:
+            label = f"@{f['handle']}"
+            extra = " - ".join(x for x in (f.get("name") or "", f.get("signature") or "") if x)
+            if extra:
+                label = f"{label} ({extra[:70]})"
+            creator_bits.append(label)
+        parts.append("Follows creators: " + ", ".join(creator_bits))
+    return " | ".join(parts)[:600]
+
+
 def _assess_post(post: Dict[str, Any], style_description: str) -> Dict[str, Any]:
     style = (style_description or "").strip()
     if not style:
@@ -398,7 +440,7 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                     with conn.cursor(row_factory=dict_row) as cur:
                         cur.execute(
                             """
-                            SELECT platform, handle, display_name, bio, style_description, updated_at
+                            SELECT platform, handle, display_name, bio, following_json, style_description, updated_at
                             FROM profiles
                             ORDER BY updated_at DESC
                             LIMIT 50
@@ -436,7 +478,8 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                                 p.author_url, p.author_followers, p.caption, p.views, p.likes,
                                 p.comments, p.shares, p.duration_sec, p.audio_title, p.hashtags,
                                 p.published_at, p.vibe_score, p.liked, p.followed,
-                                p.assessed_for_profile, p.first_seen_at, p.last_seen_at, p.last_run_id,
+                                p.assessed_for_profile, p.frame_data_url,
+                                p.first_seen_at, p.last_seen_at, p.last_run_id,
                                 c.median_views AS creator_median_views,
                                 c.post_count AS creator_post_count,
                                 CASE
@@ -528,25 +571,42 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                 display_name = str(body.get("display_name") or "").strip()
                 bio = str(body.get("bio") or "").strip()
                 style_desc = str(body.get("style_description") or "").strip()
+                following = _normalize_following(body.get("following"))
+                derived_style = _derive_style_from_following(bio, following)
                 with pool.connection() as conn:
                     with conn.cursor(row_factory=dict_row) as cur:
                         cur.execute(
                             """
-                            INSERT INTO profiles (platform, handle, display_name, bio, style_description, updated_at)
-                            VALUES (%s, %s, %s, %s, %s, NOW())
+                            INSERT INTO profiles (platform, handle, display_name, bio, following_json, style_description, updated_at)
+                            VALUES (%s, %s, %s, %s, %s::jsonb, %s, NOW())
                             ON CONFLICT (platform, handle) DO UPDATE SET
                                 display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE profiles.display_name END,
                                 bio = CASE WHEN EXCLUDED.bio <> '' THEN EXCLUDED.bio ELSE profiles.bio END,
+                                following_json = CASE
+                                    WHEN jsonb_array_length(EXCLUDED.following_json) > 0 THEN EXCLUDED.following_json
+                                    ELSE profiles.following_json
+                                END,
                                 style_description = CASE
-                                    WHEN EXCLUDED.style_description <> '' THEN EXCLUDED.style_description
-                                    WHEN profiles.style_description <> '' THEN profiles.style_description
-                                    WHEN EXCLUDED.bio <> '' THEN EXCLUDED.bio
-                                    ELSE ''
+                                    WHEN %s <> '' THEN %s
+                                    WHEN profiles.style_description <> '' AND profiles.style_description <> profiles.bio THEN profiles.style_description
+                                    WHEN %s <> '' THEN %s
+                                    ELSE profiles.style_description
                                 END,
                                 updated_at = NOW()
-                            RETURNING platform, handle, display_name, bio, style_description, updated_at
+                            RETURNING platform, handle, display_name, bio, following_json, style_description, updated_at
                             """,
-                            (platform, handle, display_name, bio, style_desc or bio),
+                            (
+                                platform,
+                                handle,
+                                display_name,
+                                bio,
+                                json.dumps(following),
+                                style_desc or derived_style,
+                                style_desc,
+                                style_desc,
+                                derived_style,
+                                derived_style,
+                            ),
                         )
                         row = _row_json(cur.fetchone())
                     conn.commit()
@@ -570,6 +630,34 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                                 style_desc = str(prow[0])
                 result = _assess_post(post, style_desc)
                 self._send_json(200, {**result, "style_description": style_desc})
+                return
+
+            if path == "/api/frames":
+                run_id = str(body.get("run_id") or "").strip()
+                platform = str(body.get("platform") or "tiktok").strip().lower()
+                url = str(body.get("url") or "").strip()
+                frame_data_url = str(body.get("frame_data_url") or "").strip()
+                if not run_id or not url or not frame_data_url.startswith("data:image/"):
+                    self._send_json(400, {"error": "run_id, url, and data:image/* frame_data_url are required"})
+                    return
+                if len(frame_data_url) > 2_000_000:
+                    self._send_json(413, {"error": "frame_data_url too large"})
+                    return
+                with pool.connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO posts (url, platform, frame_data_url, last_run_id, last_seen_at)
+                            VALUES (%s, %s, %s, %s, NOW())
+                            ON CONFLICT (url) DO UPDATE SET
+                                frame_data_url = EXCLUDED.frame_data_url,
+                                last_seen_at = NOW(),
+                                last_run_id = EXCLUDED.last_run_id
+                            """,
+                            (url, platform, frame_data_url, run_id),
+                        )
+                    conn.commit()
+                self._send_json(200, {"ok": True, "url": url})
                 return
 
             if path == "/api/interactions":
@@ -715,11 +803,16 @@ def run_check() -> int:
                 "platform": "tiktok",
                 "handle": "__radar_check_profile__",
                 "display_name": "Check Profile",
-                "bio": "AI tools automation radar",
-                "style_description": "AI tools automation radar",
+                "bio": "",
+                "following": [
+                    {"handle": "ai_builder", "name": "AI Builder", "signature": "AI tools and coding automation"},
+                    {"handle": "workflow_lab", "name": "Workflow Lab", "signature": "SaaS automation workflows"},
+                ],
             },
         )
         assert st == 200 and prof_res["profile"]["handle"] == "__radar_check_profile__", f"profile sync failed: {prof_res}"
+        assert "ai_builder" in prof_res["profile"]["style_description"], f"expected derived style from following: {prof_res}"
+        assert len(prof_res["profile"]["following_json"]) == 2, f"expected 2 following saved: {prof_res}"
 
         st, tt_run_res = _http_json(
             f"{base}/api/runs",
@@ -801,6 +894,18 @@ def run_check() -> int:
         created_urls.append(fp0["url"])
         if fp0.get("author_handle"):
             created_creators.append(("facebook", fp0["author_handle"]))
+
+        st, frame_res = _http_json(
+            f"{base}/api/frames",
+            "POST",
+            {
+                "run_id": tt_run_id,
+                "platform": "tiktok",
+                "url": p0["url"],
+                "frame_data_url": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+            },
+        )
+        assert st == 200 and frame_res["ok"] is True, f"frame upload failed: {frame_res}"
 
         st, inter_res = _http_json(
             f"{base}/api/interactions",

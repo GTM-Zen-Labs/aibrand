@@ -188,6 +188,7 @@ async function findSocialTab() {
 
 async function syncProfileToServer(platform, profile, styleOverride = "") {
   if (!platform || !profile || !profile.handle) return profile;
+  const following = Array.isArray(profile.following) ? profile.following : [];
   try {
     const res = await fetch(`${scanState.apiBase}/api/profiles/sync`, {
       method: "POST",
@@ -197,22 +198,28 @@ async function syncProfileToServer(platform, profile, styleOverride = "") {
         handle: profile.handle,
         display_name: profile.display_name || "",
         bio: profile.bio || "",
+        following,
         style_description: styleOverride || profile.style_description || ""
       })
     });
     if (res.ok) {
       const data = await res.json();
       if (data && data.profile) {
+        const savedFollowing = Array.isArray(data.profile.following_json)
+          ? data.profile.following_json
+          : following;
         return {
           handle: data.profile.handle || profile.handle,
           display_name: data.profile.display_name || profile.display_name || "",
           bio: data.profile.bio || profile.bio || "",
+          following: savedFollowing,
+          following_count: savedFollowing.length,
           style_description: data.profile.style_description || ""
         };
       }
     }
   } catch (_) {}
-  return profile;
+  return { ...profile, following_count: following.length };
 }
 
 async function detectContext(apiBase) {
@@ -461,6 +468,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         scheduleFlush();
       }
     }
+    return;
+  }
+
+  if (msg.type === "CAPTURE_FRAME") {
+    if (!scanState.active || !scanState.runId || !msg.url) return;
+    const windowId = sender.tab && sender.tab.windowId;
+    if (!windowId) return;
+    chrome.tabs.captureVisibleTab(windowId, { format: "jpeg", quality: 60 }, (dataUrl) => {
+      if (chrome.runtime.lastError || !dataUrl) return;
+      fetch(`${scanState.apiBase}/api/frames`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          run_id: scanState.runId,
+          platform: scanState.platform,
+          url: msg.url,
+          frame_data_url: dataUrl
+        })
+      }).catch(() => {});
+    });
     return;
   }
 

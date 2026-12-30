@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS posts (
     liked BOOLEAN NOT NULL DEFAULT FALSE,
     followed BOOLEAN NOT NULL DEFAULT FALSE,
     assessed_for_profile TEXT NOT NULL DEFAULT '',
+    frame_data_url TEXT NOT NULL DEFAULT '',
     first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_run_id TEXT REFERENCES scan_runs(id) ON DELETE SET NULL
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     handle TEXT NOT NULL,
     display_name TEXT NOT NULL DEFAULT '',
     bio TEXT NOT NULL DEFAULT '',
+    following_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     style_description TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (platform, handle)
@@ -75,6 +77,8 @@ ALTER TABLE posts ADD COLUMN IF NOT EXISTS vibe_score DOUBLE PRECISION;
 ALTER TABLE posts ADD COLUMN IF NOT EXISTS liked BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE posts ADD COLUMN IF NOT EXISTS followed BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE posts ADD COLUMN IF NOT EXISTS assessed_for_profile TEXT NOT NULL DEFAULT '';
+ALTER TABLE posts ADD COLUMN IF NOT EXISTS frame_data_url TEXT NOT NULL DEFAULT '';
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS following_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_posts_platform_seen ON posts (platform, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_last_run ON posts (last_run_id);

@@ -20,6 +20,7 @@
       url.includes("/api/recommend/item_list") ||
       url.includes("/api/post/item_list") ||
       url.includes("/api/creator/item_list") ||
+      url.includes("/api/user/list") ||
       url.includes("/api/search/")
     );
   }

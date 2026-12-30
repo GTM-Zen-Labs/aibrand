@@ -42,7 +42,8 @@ function render(st, errOverride = "") {
   const prof = (st && st.profile) || {};
   if (prof.handle) {
     currentHandle = prof.handle;
-    el("detectedProfile").textContent = ` · @${prof.handle}`;
+    const fCount = Number(prof.following_count || (prof.following && prof.following.length) || 0);
+    el("detectedProfile").textContent = fCount > 0 ? ` · @${prof.handle} (${fCount} following)` : ` · @${prof.handle}`;
   } else {
     el("detectedProfile").textContent = " · (profile not detected)";
   }
