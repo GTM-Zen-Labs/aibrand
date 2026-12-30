@@ -618,8 +618,163 @@
       .catch(() => {});
   });
 
+  async function scanPageProfile() {
+    if (platform === "tiktok") {
+      let handle = "";
+      let display_name = "";
+      let bio = "";
+      let secUid = "";
+
+      const pathMatch = (location.pathname || "").match(/^\/@([^/?#]+)/);
+      if (pathMatch) handle = pathMatch[1];
+
+      const rehyd = document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__");
+      if (rehyd && rehyd.textContent) {
+        try {
+          const data = JSON.parse(rehyd.textContent);
+          const scope = (data && data.__DEFAULT_SCOPE__) || {};
+          const detailUser =
+            (scope["webapp.user-detail"] &&
+              scope["webapp.user-detail"].userInfo &&
+              scope["webapp.user-detail"].userInfo.user) ||
+            null;
+          if (detailUser) {
+            if (!handle && detailUser.uniqueId) handle = String(detailUser.uniqueId);
+            if (detailUser.nickname || detailUser.nickName) {
+              display_name = String(detailUser.nickname || detailUser.nickName);
+            }
+            if (detailUser.signature) bio = String(detailUser.signature);
+            if (detailUser.secUid) secUid = String(detailUser.secUid);
+          }
+        } catch (_) {}
+      }
+
+      if (!display_name) {
+        const subEl = document.querySelector('[data-e2e="user-subtitle"], [data-e2e="user-title"]');
+        if (subEl) display_name = (subEl.innerText || "").trim();
+      }
+      if (!bio) {
+        const bioEl = document.querySelector('[data-e2e="user-bio"]');
+        if (bioEl) bio = (bioEl.innerText || "").trim();
+      }
+
+      const selfKey = handle.toLowerCase();
+      const localMap = new Map();
+      const addUser = (u) => {
+        if (!u || typeof u !== "object") return;
+        const h = String(u.uniqueId || u.handle || "").trim().replace(/^@/, "");
+        const k = h.toLowerCase();
+        if (!k || k === selfKey || localMap.has(k)) return;
+        localMap.set(k, {
+          handle: h,
+          name: String(u.nickname || u.nickName || u.name || "").trim().slice(0, 80),
+          signature: String(u.signature || u.bio || "").trim().replace(/\s+/g, " ").slice(0, 120)
+        });
+      };
+
+      // 1. API fetch for this profile's secUid (does not mutate logged-in user's followingMap)
+      if (secUid) {
+        try {
+          const apiUrl = `/api/user/list/?count=30&minCursor=0&maxCursor=0&scene=21&secUid=${encodeURIComponent(secUid)}`;
+          const res = await fetch(apiUrl, { credentials: "include" });
+          if (res.ok) {
+            const payload = JSON.parse(await res.text());
+            const list = (payload && payload.userList) || [];
+            if (Array.isArray(list)) {
+              for (const item of list) addUser(item && item.user ? item.user : item);
+            }
+          }
+        } catch (_) {}
+      }
+
+      // 2. DOM fallback: click Following tab/count and scrape modal list
+      if (localMap.size === 0) {
+        const trigger = document.querySelector('[data-e2e="following-count"], [data-e2e="following"]');
+        if (trigger) {
+          try {
+            trigger.click();
+            await sleep(1500);
+          } catch (_) {}
+        }
+        const nodes = document.querySelectorAll('[data-e2e="user-list-item"], [data-e2e="following-item"]');
+        for (const node of nodes) {
+          const link = node.tagName === "A" ? node : node.querySelector('a[href^="/@"]');
+          const href = (link && link.getAttribute("href")) || "";
+          const m = href.match(/\/@([^/?#]+)/);
+          if (!m) continue;
+          const nameEl = node.querySelector('[data-e2e*="title" i], [data-e2e*="name" i], span, p');
+          addUser({ handle: m[1], name: nameEl ? (nameEl.innerText || "").trim() : "" });
+        }
+      }
+
+      const following = Array.from(localMap.values()).slice(0, 40);
+      return {
+        platform: "tiktok",
+        handle: handle.replace(/^@/, ""),
+        display_name,
+        bio,
+        following,
+        following_count: following.length
+      };
+    }
+
+    if (platform === "facebook") {
+      const href = location.href || "";
+      let handle = "";
+      const idMatch = href.match(/profile\.php\?id=(\d+)/);
+      if (idMatch) {
+        handle = idMatch[1];
+      } else {
+        const slugMatch = href.match(/facebook\.com\/([A-Za-z0-9._-]{3,})\/?(?:\?|\/|$)/);
+        if (
+          slugMatch &&
+          !["reel", "reels", "watch", "groups", "marketplace", "friends", "notifications", "messages", "home", "gaming", "bookmarks", "events"].includes(
+            slugMatch[1].toLowerCase()
+          )
+        ) {
+          handle = slugMatch[1];
+        }
+      }
+      const h1 = document.querySelector("h1");
+      const display_name = h1 ? (h1.innerText || "").trim() : "";
+      const localMap = new Map();
+      const selfKey = handle.toLowerCase();
+      const links = document.querySelectorAll('div[role="main"] a[href*="facebook.com/"]');
+      for (const a of links) {
+        const lhref = a.getAttribute("href") || "";
+        const m = lhref.match(/facebook\.com\/([A-Za-z0-9._-]{3,})\/?(?:\?|$)/);
+        if (!m) continue;
+        const h = m[1];
+        const k = h.toLowerCase();
+        if (k === selfKey || ["reel", "reels", "watch", "groups", "photo", "videos", "posts", "about", "friends", "following"].includes(k)) continue;
+        const name = (a.innerText || "").trim();
+        if (!name || name.length > 60) continue;
+        if (!localMap.has(k)) localMap.set(k, { handle: h, name, signature: "" });
+        if (localMap.size >= 40) break;
+      }
+      const following = Array.from(localMap.values());
+      return {
+        platform: "facebook",
+        handle,
+        display_name,
+        bio: "",
+        following,
+        following_count: following.length
+      };
+    }
+
+    return { platform: "", handle: "", display_name: "", bio: "", following: [], following_count: 0 };
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || !msg.type) return;
+
+    if (msg.type === "SCAN_PAGE_PROFILE") {
+      scanPageProfile()
+        .then((profile) => sendResponse({ ok: true, profile }))
+        .catch((err) => sendResponse({ ok: false, error: String((err && err.message) || err) }));
+      return true;
+    }
 
     if (msg.type === "DETECT_PROFILE") {
       const prof = detectProfile();

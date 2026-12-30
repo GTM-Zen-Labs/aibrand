@@ -93,7 +93,20 @@
     color: var(--text);
     padding: 7px 9px;
   }
-  textarea { resize: vertical; min-height: 48px; }
+  .style-view {
+    font-size: 12px;
+    line-height: 1.4;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    padding: 7px 9px;
+    min-height: 44px;
+    max-height: 92px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
   button { cursor: pointer; font-weight: 600; }
   button:hover { border-color: var(--sky); }
   button:disabled { opacity: .45; cursor: not-allowed; }
@@ -162,8 +175,8 @@
         Auto Like &amp; Follow
       </label>
     </div>
-    <label>Profile Style (used to assess Like &amp; Follow)
-      <textarea id="profileStyle" placeholder="e.g. AI tools, coding automation, SaaS reviews"></textarea>
+    <label>Profile Style (read-only &mdash; edit on dashboard)
+      <div id="profileStyle" class="style-view">No profile style saved yet. Scan &amp; save on the dashboard.</div>
     </label>
     <div class="btns">
       <button id="btnStart" class="btn-start" type="button">Start Scan</button>

@@ -571,6 +571,7 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                 display_name = str(body.get("display_name") or "").strip()
                 bio = str(body.get("bio") or "").strip()
                 style_desc = str(body.get("style_description") or "").strip()
+                recompute_style = bool(body.get("recompute_style"))
                 following = _normalize_following(body.get("following"))
                 derived_style = _derive_style_from_following(bio, following)
                 with pool.connection() as conn:
@@ -588,6 +589,7 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                                 END,
                                 style_description = CASE
                                     WHEN %s <> '' THEN %s
+                                    WHEN %s AND %s <> '' THEN %s
                                     WHEN profiles.style_description <> '' AND profiles.style_description <> profiles.bio THEN profiles.style_description
                                     WHEN %s <> '' THEN %s
                                     ELSE profiles.style_description
@@ -604,6 +606,9 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                                 style_desc or derived_style,
                                 style_desc,
                                 style_desc,
+                                recompute_style,
+                                derived_style,
+                                derived_style,
                                 derived_style,
                                 derived_style,
                             ),
@@ -813,6 +818,31 @@ def run_check() -> int:
         assert st == 200 and prof_res["profile"]["handle"] == "__radar_check_profile__", f"profile sync failed: {prof_res}"
         assert "ai_builder" in prof_res["profile"]["style_description"], f"expected derived style from following: {prof_res}"
         assert len(prof_res["profile"]["following_json"]) == 2, f"expected 2 following saved: {prof_res}"
+
+        st, prof_recomp = _http_json(
+            f"{base}/api/profiles/sync",
+            "POST",
+            {
+                "platform": "tiktok",
+                "handle": "__radar_check_profile__",
+                "recompute_style": True,
+                "following": [
+                    {"handle": "llm_ops", "name": "LLM Ops", "signature": "AI agents and evals"},
+                ],
+            },
+        )
+        assert st == 200 and "llm_ops" in prof_recomp["profile"]["style_description"], f"recompute_style failed: {prof_recomp}"
+
+        st, prof_override = _http_json(
+            f"{base}/api/profiles/sync",
+            "POST",
+            {
+                "platform": "tiktok",
+                "handle": "__radar_check_profile__",
+                "style_description": "AI tools and automation workflow",
+            },
+        )
+        assert st == 200 and prof_override["profile"]["style_description"] == "AI tools and automation workflow", f"style override failed: {prof_override}"
 
         st, tt_run_res = _http_json(
             f"{base}/api/runs",

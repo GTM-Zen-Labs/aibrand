@@ -8,6 +8,7 @@ const DEFAULT_API_BASE = "http://127.0.0.1:8787";
 const EXTERNAL_COMMANDS = new Set([
   "PING",
   "DETECT_CONTEXT",
+  "SCAN_PROFILE_URL",
   "UPDATE_PROFILE_STYLE",
   "START_SCAN",
   "STOP_SCAN",
@@ -186,7 +187,7 @@ async function findSocialTab() {
   return socialTabs[0];
 }
 
-async function syncProfileToServer(platform, profile, styleOverride = "") {
+async function syncProfileToServer(platform, profile, styleOverride = "", recomputeStyle = false) {
   if (!platform || !profile || !profile.handle) return profile;
   const following = Array.isArray(profile.following) ? profile.following : [];
   const explicitCount =
@@ -203,7 +204,8 @@ async function syncProfileToServer(platform, profile, styleOverride = "") {
         display_name: profile.display_name || "",
         bio: profile.bio || "",
         following,
-        style_description: styleOverride || profile.style_description || ""
+        style_description: styleOverride || profile.style_description || "",
+        recompute_style: Boolean(recomputeStyle)
       })
     });
     if (res.ok) {
@@ -330,6 +332,40 @@ async function handleCommand(msg) {
 
   if (msg.type === "DETECT_CONTEXT") {
     return detectContext(msg.apiBase);
+  }
+
+  if (msg.type === "SCAN_PROFILE_URL") {
+    if (msg.apiBase) scanState.apiBase = String(msg.apiBase).replace(/\/+$/, "");
+    const profileUrl = String(msg.profileUrl || "").trim();
+    const platform = platformFromUrl(profileUrl);
+    if (!platform || !/^https?:\/\//i.test(profileUrl)) {
+      return { ok: false, error: "Enter a valid TikTok or Facebook profile URL." };
+    }
+    const tab = await chrome.tabs.create({ url: profileUrl, active: true });
+    const ready = await waitForTabReady(tab.id, 25000);
+    if (!ready) {
+      await ensureContentScript(tab.id);
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+    const resp = await sendTabCommand(tab.id, { type: "SCAN_PAGE_PROFILE" });
+    if (!resp || !resp.ok || !resp.profile || !resp.profile.handle) {
+      return { ok: false, error: "Could not read profile handle from that page." };
+    }
+    const saved = await syncProfileToServer(platform, resp.profile, "", true);
+    if (
+      scanState.profile &&
+      scanState.profile.handle &&
+      scanState.profile.handle.toLowerCase() === String(saved.handle || "").toLowerCase()
+    ) {
+      scanState.profile = saved;
+    }
+    return {
+      ok: true,
+      platform,
+      profile: { ...saved, platform },
+      tabId: tab.id,
+      state: snapshot()
+    };
   }
 
   if (msg.type === "UPDATE_PROFILE_STYLE") {
