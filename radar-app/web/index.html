@@ -294,6 +294,11 @@ window.addEventListener("message", (event) => {
     return;
   }
   const { reqId, response } = event.data;
+  if (response && typeof response.error === "string" && response.error.includes("Extension context invalidated")) {
+    bridgeReady = false;
+    el("extStatus").textContent = "Reload page";
+    el("extStatus").className = "pill err";
+  }
   const entry = pendingBridgeReqs.get(reqId);
   if (entry) {
     clearTimeout(entry.timer);
@@ -375,9 +380,10 @@ function syncFromExtState(st) {
   if (st.status) el("kpiStatus").textContent = st.status;
   if (st.platform) {
     const fCount = Number((st.profile && (st.profile.following_count || (st.profile.following && st.profile.following.length))) || 0);
-    const h = st.profile && st.profile.handle ? ` · @${st.profile.handle}${fCount > 0 ? ` (${fCount} following)` : ""}` : "";
+    const hasHandle = Boolean(st.profile && st.profile.handle);
+    const h = hasHandle ? ` · @${st.profile.handle}${fCount > 0 ? ` (${fCount} following)` : ""}` : " · open profile / log in";
     el("detectedPill").textContent = `${st.platform.toUpperCase()}${h}`;
-    el("detectedPill").className = "pill ok";
+    el("detectedPill").className = hasHandle ? "pill ok" : "pill";
   }
   if (st.profile && st.profile.style_description && !el("profileStyle").value.trim()) {
     el("profileStyle").value = st.profile.style_description;
@@ -397,12 +403,21 @@ function syncFromExtState(st) {
 }
 
 async function detectContext() {
+  el("detectedPill").textContent = "Detecting…";
+  el("detectedPill").className = "pill";
   try {
     const res = await extSend({ type: "DETECT_CONTEXT", apiBase: API_BASE });
     syncFromExtState(res.state);
-    if (!res.ok) setMsg(res.error || "Could not detect social tab.");
+    if (!res.ok) {
+      el("detectedPill").textContent = res.error || "Could not detect social tab";
+      el("detectedPill").className = "pill err";
+    }
   } catch (err) {
-    setMsg(`Detect failed: ${err.message}`);
+    const msg = String((err && err.message) || err);
+    el("detectedPill").textContent = msg.includes("invalidated") || msg.includes("timed out")
+      ? "Refresh page to reconnect"
+      : msg;
+    el("detectedPill").className = "pill err";
   }
 }
 

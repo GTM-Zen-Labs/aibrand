@@ -222,6 +222,29 @@ async function syncProfileToServer(platform, profile, styleOverride = "") {
   return { ...profile, following_count: following.length };
 }
 
+async function ensureContentScript(tabId) {
+  const pong = await sendTabCommand(tabId, { type: "PING_CONTENT" });
+  if (pong && pong.ok) return true;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["page_hook.js"],
+      world: "MAIN"
+    });
+  } catch (_) {}
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["content.js"],
+      world: "ISOLATED"
+    });
+  } catch (_) {
+    return false;
+  }
+  const pong2 = await sendTabCommand(tabId, { type: "PING_CONTENT" });
+  return Boolean(pong2 && pong2.ok);
+}
+
 async function detectContext(apiBase) {
   if (apiBase) scanState.apiBase = apiBase.replace(/\/+$/, "");
   const tab = await findSocialTab();
@@ -233,13 +256,15 @@ async function detectContext(apiBase) {
     scanState.platform = platform;
     scanState.tabId = tab.id;
   }
+  await ensureContentScript(tab.id);
   const resp = await sendTabCommand(tab.id, { type: "DETECT_PROFILE" });
-  const rawProfile = (resp && resp.profile) || { handle: "", display_name: "", bio: "" };
+  const rawProfile = (resp && resp.profile) || { handle: "", display_name: "", bio: "", following: [] };
   const merged = await syncProfileToServer(platform, rawProfile);
   if (!scanState.active) {
     scanState.profile = merged;
   }
-  return { ok: true, platform, profile: merged, tabId: tab.id, state: snapshot() };
+  const warning = !merged.handle ? "Logged-in handle not found on tab" : "";
+  return { ok: true, platform, profile: merged, tabId: tab.id, warning, state: snapshot() };
 }
 
 async function openOrReuseFeedTab(platform, preferredTabId = null) {

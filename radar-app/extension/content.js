@@ -79,27 +79,46 @@
       let bio = "";
       let secUid = "";
 
-      const navLink = document.querySelector('a[data-e2e="nav-profile"], a[data-e2e="profile-icon"]');
+      const navLink = document.querySelector(
+        'a[data-e2e="nav-profile"], [data-e2e="nav-profile"] a, a[data-e2e="profile-icon"], a[aria-label*="Profile" i], a[aria-label*="Hồ sơ" i]'
+      );
       if (navLink) {
         const href = navLink.getAttribute("href") || "";
         const m = href.match(/\/@([^/?#]+)/);
         if (m) handle = m[1];
       }
 
+      if (!handle) {
+        const pathMatch = (location.pathname || "").match(/^\/@([^/?#]+)/);
+        if (pathMatch) {
+          handle = pathMatch[1];
+          const subEl = document.querySelector('[data-e2e="user-subtitle"]');
+          const bioEl = document.querySelector('[data-e2e="user-bio"]');
+          if (subEl) display_name = (subEl.innerText || "").trim();
+          if (bioEl) bio = (bioEl.innerText || "").trim();
+        }
+      }
+
       const rehyd = document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__");
       if (rehyd && rehyd.textContent) {
         try {
           const data = JSON.parse(rehyd.textContent);
-          const user =
-            (data.__DEFAULT_SCOPE__ &&
-              data.__DEFAULT_SCOPE__["webapp.app-context"] &&
-              data.__DEFAULT_SCOPE__["webapp.app-context"].user) ||
+          const scope = (data && data.__DEFAULT_SCOPE__) || {};
+          const appUser =
+            (scope["webapp.app-context"] && scope["webapp.app-context"].user) || null;
+          const detailUser =
+            (scope["webapp.user-detail"] &&
+              scope["webapp.user-detail"].userInfo &&
+              scope["webapp.user-detail"].userInfo.user) ||
             null;
-          if (user) {
+          for (const user of [appUser, detailUser]) {
+            if (!user) continue;
             if (!handle && user.uniqueId) handle = String(user.uniqueId);
-            if (user.nickName) display_name = String(user.nickName);
-            if (user.signature) bio = String(user.signature);
-            if (user.secUid) secUid = String(user.secUid);
+            if (!display_name && (user.nickName || user.nickname)) {
+              display_name = String(user.nickName || user.nickname);
+            }
+            if (!bio && user.signature) bio = String(user.signature);
+            if (!secUid && user.secUid) secUid = String(user.secUid);
           }
         } catch (_) {}
       }
