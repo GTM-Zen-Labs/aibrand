@@ -189,6 +189,10 @@ async function findSocialTab() {
 async function syncProfileToServer(platform, profile, styleOverride = "") {
   if (!platform || !profile || !profile.handle) return profile;
   const following = Array.isArray(profile.following) ? profile.following : [];
+  const explicitCount =
+    typeof profile.following_count === "number" && profile.following_count >= 0
+      ? profile.following_count
+      : null;
   try {
     const res = await fetch(`${scanState.apiBase}/api/profiles/sync`, {
       method: "POST",
@@ -213,13 +217,13 @@ async function syncProfileToServer(platform, profile, styleOverride = "") {
           display_name: data.profile.display_name || profile.display_name || "",
           bio: data.profile.bio || profile.bio || "",
           following: savedFollowing,
-          following_count: savedFollowing.length,
+          following_count: explicitCount !== null ? explicitCount : savedFollowing.length,
           style_description: data.profile.style_description || ""
         };
       }
     }
   } catch (_) {}
-  return { ...profile, following_count: following.length };
+  return { ...profile, following_count: explicitCount !== null ? explicitCount : following.length };
 }
 
 async function ensureContentScript(tabId) {

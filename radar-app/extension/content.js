@@ -30,6 +30,43 @@
   let stepBusy = false;
   const assessedKeys = new Set();
   const followingMap = new Map();
+  let followingOwner = "";
+  let followingTotal = null;
+
+  function resetFollowingIfOwnerChanged(ownerKey) {
+    const key = String(ownerKey || "").trim();
+    if (key && followingOwner && key !== followingOwner) {
+      followingMap.clear();
+      followingTotal = null;
+    }
+    if (key) followingOwner = key;
+  }
+
+  function isOwnFollowingListUrl(url, mySecUid) {
+    if (!url || typeof url !== "string" || !url.includes("/api/user/list")) return false;
+    try {
+      const parsed = new URL(url, location.origin);
+      if (parsed.searchParams.get("scene") !== "21") return false;
+      const reqSecUid = parsed.searchParams.get("secUid") || "";
+      if (reqSecUid) {
+        return Boolean(mySecUid) && reqSecUid === mySecUid;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function parseCompactCount(raw) {
+    const text = String(raw || "").trim().replace(/,/g, "");
+    const m = text.match(/^(\d+(?:\.\d+)?)([KMB])?$/i);
+    if (!m) return null;
+    const base = Number(m[1]);
+    if (!Number.isFinite(base)) return null;
+    const suffix = (m[2] || "").toUpperCase();
+    const mult = suffix === "K" ? 1e3 : suffix === "M" ? 1e6 : suffix === "B" ? 1e9 : 1;
+    return Math.round(base * mult);
+  }
 
   function recordFollowingUser(user) {
     if (!user || typeof user !== "object") return;
@@ -42,17 +79,34 @@
     followingMap.set(key, { handle, name, signature });
   }
 
-  function ingestFollowingPayload(rawBody) {
-    if (!rawBody || typeof rawBody !== "string") return;
+  function ingestFollowingPayload(rawBody, selfHandle = "") {
+    if (!rawBody || typeof rawBody !== "string") return false;
     try {
       const data = JSON.parse(rawBody);
-      const list = (data && data.userList) || [];
-      if (!Array.isArray(list)) return;
+      if (!data || typeof data !== "object") return false;
+      if (data.statusCode !== undefined && data.statusCode !== 0) return false;
+      if (data.status_code !== undefined && data.status_code !== 0) return false;
+      const list = data.userList;
+      if (!Array.isArray(list)) return false;
+      const selfKey = String(selfHandle || "").trim().replace(/^@/, "").toLowerCase();
       for (const item of list) {
-        if (item && item.user) recordFollowingUser(item.user);
-        else recordFollowingUser(item);
+        const u = item && item.user ? item.user : item;
+        const h = String((u && (u.uniqueId || u.handle)) || "").trim().replace(/^@/, "").toLowerCase();
+        if (selfKey && h === selfKey) continue;
+        recordFollowingUser(u);
       }
-    } catch (_) {}
+      const total = Number(data.total);
+      if (
+        Number.isFinite(total) &&
+        total >= 0 &&
+        (total > 0 || (list.length === 0 && data.hasMore === false))
+      ) {
+        followingTotal = total;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   function sleep(ms) {
@@ -72,32 +126,47 @@
     return CHECKPOINT_TEXT_MARKERS.some((m) => text.includes(m));
   }
 
+  function extractJsonObjectAfter(text, marker) {
+    const idx = text.indexOf(marker);
+    if (idx === -1) return null;
+    const start = text.indexOf("{", idx + marker.length);
+    if (start === -1) return null;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          try {
+            return JSON.parse(text.slice(start, i + 1));
+          } catch (_) {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   function detectProfile() {
     if (platform === "tiktok") {
       let handle = "";
       let display_name = "";
       let bio = "";
       let secUid = "";
-
-      const navLink = document.querySelector(
-        'a[data-e2e="nav-profile"], [data-e2e="nav-profile"] a, a[data-e2e="profile-icon"], a[aria-label*="Profile" i], a[aria-label*="Hồ sơ" i]'
-      );
-      if (navLink) {
-        const href = navLink.getAttribute("href") || "";
-        const m = href.match(/\/@([^/?#]+)/);
-        if (m) handle = m[1];
-      }
-
-      if (!handle) {
-        const pathMatch = (location.pathname || "").match(/^\/@([^/?#]+)/);
-        if (pathMatch) {
-          handle = pathMatch[1];
-          const subEl = document.querySelector('[data-e2e="user-subtitle"]');
-          const bioEl = document.querySelector('[data-e2e="user-bio"]');
-          if (subEl) display_name = (subEl.innerText || "").trim();
-          if (bioEl) bio = (bioEl.innerText || "").trim();
-        }
-      }
+      let followingCount = null;
+      let detailUser = null;
+      let detailStats = null;
 
       const rehyd = document.getElementById("__UNIVERSAL_DATA_FOR_REHYDRATION__");
       if (rehyd && rehyd.textContent) {
@@ -106,55 +175,122 @@
           const scope = (data && data.__DEFAULT_SCOPE__) || {};
           const appUser =
             (scope["webapp.app-context"] && scope["webapp.app-context"].user) || null;
-          const detailUser =
-            (scope["webapp.user-detail"] &&
-              scope["webapp.user-detail"].userInfo &&
-              scope["webapp.user-detail"].userInfo.user) ||
-            null;
-          for (const user of [appUser, detailUser]) {
-            if (!user) continue;
-            if (!handle && user.uniqueId) handle = String(user.uniqueId);
-            if (!display_name && (user.nickName || user.nickname)) {
-              display_name = String(user.nickName || user.nickname);
+          const userInfo =
+            (scope["webapp.user-detail"] && scope["webapp.user-detail"].userInfo) || null;
+          detailUser = (userInfo && userInfo.user) || null;
+          detailStats = (userInfo && (userInfo.stats || userInfo.statsV2)) || null;
+          if (appUser) {
+            if (appUser.uniqueId) handle = String(appUser.uniqueId);
+            if (appUser.nickName || appUser.nickname) {
+              display_name = String(appUser.nickName || appUser.nickname);
             }
-            if (!bio && user.signature) bio = String(user.signature);
-            if (!secUid && user.secUid) secUid = String(user.secUid);
+            if (appUser.signature) bio = String(appUser.signature);
+            if (appUser.secUid) secUid = String(appUser.secUid);
+            const appFollowing = Number(appUser.followingCount);
+            if (Number.isInteger(appFollowing) && appFollowing >= 0) {
+              followingCount = appFollowing;
+            }
           }
         } catch (_) {}
       }
 
-      return { platform: "tiktok", handle: handle.replace(/^@/, ""), display_name, bio, secUid };
+      if (!handle) {
+        const navSelectors = [
+          'a[data-e2e="nav-profile"]',
+          '[data-e2e="nav-profile"] a',
+          'a[data-e2e="profile-icon"]',
+          '[data-e2e="profile-icon"] a'
+        ];
+        for (const sel of navSelectors) {
+          const navLink = document.querySelector(sel);
+          if (!navLink) continue;
+          const href = navLink.getAttribute("href") || "";
+          const m = href.match(/\/@([^/?#]+)/);
+          if (m) {
+            handle = m[1];
+            break;
+          }
+        }
+      }
+
+      handle = handle.replace(/^@/, "");
+
+      if (
+        handle &&
+        detailUser &&
+        detailUser.uniqueId &&
+        String(detailUser.uniqueId).replace(/^@/, "").toLowerCase() === handle.toLowerCase()
+      ) {
+        if (!display_name && (detailUser.nickName || detailUser.nickname)) {
+          display_name = String(detailUser.nickName || detailUser.nickname);
+        }
+        if (!bio && detailUser.signature) bio = String(detailUser.signature);
+        if (!secUid && detailUser.secUid) secUid = String(detailUser.secUid);
+        if (followingCount === null && detailStats) {
+          const rawCount = detailStats.followingCount;
+          const parsedCount = Number(rawCount);
+          if (rawCount !== undefined && rawCount !== null && Number.isFinite(parsedCount) && parsedCount >= 0) {
+            followingCount = Math.round(parsedCount);
+          }
+        }
+      }
+
+      if (handle) {
+        const pathMatch = (location.pathname || "").match(/^\/@([^/?#]+)/);
+        if (pathMatch && pathMatch[1].toLowerCase() === handle.toLowerCase()) {
+          if (!display_name) {
+            const subEl = document.querySelector('[data-e2e="user-subtitle"]');
+            if (subEl) display_name = (subEl.innerText || "").trim();
+          }
+          if (!bio) {
+            const bioEl = document.querySelector('[data-e2e="user-bio"]');
+            if (bioEl) bio = (bioEl.innerText || "").trim();
+          }
+          if (followingCount === null) {
+            const countEl = document.querySelector('[data-e2e="following-count"]');
+            if (countEl) {
+              const parsed = parseCompactCount(countEl.innerText);
+              if (parsed !== null) followingCount = parsed;
+            }
+          }
+        }
+      }
+
+      return { platform: "tiktok", handle, display_name, bio, secUid, followingCount };
     }
 
     if (platform === "facebook") {
       let handle = "";
       let display_name = "";
-      let bio = "";
+      const bio = "";
 
-      const candidates = Array.from(
-        document.querySelectorAll(
-          'a[aria-label*="Profile" i], a[aria-label*="Trang cá nhân" i], div[role="navigation"] a[href]'
-        )
-      );
-      for (const a of candidates) {
-        const href = a.getAttribute("href") || "";
-        const aria = (a.getAttribute("aria-label") || "").trim();
-        const idMatch = href.match(/profile\.php\?id=(\d+)/);
-        if (idMatch) {
-          handle = idMatch[1];
-          display_name = aria || (a.innerText || "").trim();
+      const scripts = Array.from(document.scripts || []);
+      for (const s of scripts) {
+        const text = (s && s.textContent) || "";
+        if (!text.includes("CurrentUserInitialData")) continue;
+        const obj = extractJsonObjectAfter(text, '"CurrentUserInitialData"');
+        if (!obj || typeof obj !== "object") continue;
+        const uid = String(obj.USER_ID || obj.ACCOUNT_ID || "");
+        if (/^[1-9]\d+$/.test(uid)) {
+          handle = uid;
+          display_name = String(obj.NAME || obj.SHORT_NAME || "").trim();
           break;
         }
-        const slugMatch = href.match(/facebook\.com\/([A-Za-z0-9._-]{3,})\/?(?:\?|$)/);
-        if (
-          slugMatch &&
-          !["reel", "reels", "watch", "groups", "marketplace", "friends", "notifications", "messages", "home", "gaming", "bookmarks", "events"].includes(
-            slugMatch[1].toLowerCase()
-          )
-        ) {
-          handle = slugMatch[1];
-          display_name = aria || (a.innerText || "").trim();
-          break;
+      }
+
+      if (!handle) {
+        const cookie = document.cookie || "";
+        const iMatch = cookie.match(/(?:^|;\s*)i_user=([1-9]\d+)/);
+        const cMatch = cookie.match(/(?:^|;\s*)c_user=([1-9]\d+)/);
+        if (iMatch) handle = iMatch[1];
+        else if (cMatch) handle = cMatch[1];
+      }
+
+      if (handle && !display_name) {
+        const selfLink = document.querySelector(`a[href*="profile.php?id=${handle}"]`);
+        if (selfLink) {
+          const text = (selfLink.innerText || "").trim();
+          if (text) display_name = text;
         }
       }
 
@@ -412,38 +548,51 @@
     }
   }
 
-  async function detectFollowing(secUid = "") {
-    if (platform !== "tiktok") return [];
+  async function detectFollowing(prof = {}) {
+    if (platform !== "tiktok") return { following: [], following_count: 0 };
 
-    // 1. Scrape DOM following items (sidebar, following tab, or modal)
-    const nodes = document.querySelectorAll(
-      '[data-e2e="following-item"], [data-e2e="user-list-item"], [data-e2e*="following" i] a[href^="/@"], [class*="Following"] a[href^="/@"]'
-    );
-    for (const node of nodes) {
-      const link = node.tagName === "A" ? node : node.querySelector('a[href^="/@"]');
-      const href = (link && link.getAttribute("href")) || "";
-      const m = href.match(/\/@([^/?#]+)/);
-      if (!m) continue;
-      const nameEl = node.querySelector('[data-e2e*="title" i], [data-e2e*="name" i], span, p');
-      recordFollowingUser({
-        handle: m[1],
-        name: nameEl ? (nameEl.innerText || "").trim() : ""
-      });
-    }
+    const handle = String(prof.handle || "").trim().replace(/^@/, "");
+    const secUid = String(prof.secUid || "").trim();
+    const selfKey = handle.toLowerCase();
+    resetFollowingIfOwnerChanged(secUid || selfKey);
 
-    // 2. If still empty and we have secUid, fetch TikTok following list with session cookies
+    // 1. API first: fetch TikTok following list for the logged-in secUid
     if (followingMap.size === 0 && secUid) {
       try {
         const apiUrl = `/api/user/list/?count=30&minCursor=0&maxCursor=0&scene=21&secUid=${encodeURIComponent(secUid)}`;
         const res = await fetch(apiUrl, { credentials: "include" });
         if (res.ok) {
           const text = await res.text();
-          ingestFollowingPayload(text);
+          ingestFollowingPayload(text, handle);
         }
       } catch (_) {}
     }
 
-    return Array.from(followingMap.values()).slice(0, 40);
+    // 2. Narrow DOM fallback only if API yielded nothing
+    if (followingMap.size === 0) {
+      const nodes = document.querySelectorAll('[data-e2e="following-item"]');
+      for (const node of nodes) {
+        const link = node.tagName === "A" ? node : node.querySelector('a[href^="/@"]');
+        const href = (link && link.getAttribute("href")) || "";
+        const m = href.match(/\/@([^/?#]+)/);
+        if (!m) continue;
+        if (selfKey && m[1].toLowerCase() === selfKey) continue;
+        const nameEl = node.querySelector('[data-e2e*="title" i], [data-e2e*="name" i], span, p');
+        recordFollowingUser({
+          handle: m[1],
+          name: nameEl ? (nameEl.innerText || "").trim() : ""
+        });
+      }
+    }
+
+    const following = Array.from(followingMap.values()).slice(0, 40);
+    const following_count =
+      typeof prof.followingCount === "number" && prof.followingCount >= 0
+        ? prof.followingCount
+        : typeof followingTotal === "number" && followingTotal >= 0
+          ? followingTotal
+          : following.length;
+    return { following, following_count };
   }
 
   window.addEventListener("message", (event) => {
@@ -453,7 +602,11 @@
       typeof event.data.url === "string" &&
       event.data.url.includes("/api/user/list")
     ) {
-      ingestFollowingPayload(event.data.body);
+      const prof = detectProfile();
+      resetFollowingIfOwnerChanged(prof.secUid || (prof.handle || "").toLowerCase());
+      if (isOwnFollowingListUrl(event.data.url, prof.secUid)) {
+        ingestFollowingPayload(event.data.body, prof.handle);
+      }
     }
     chrome.runtime
       .sendMessage({
@@ -470,8 +623,8 @@
 
     if (msg.type === "DETECT_PROFILE") {
       const prof = detectProfile();
-      detectFollowing(prof.secUid || "")
-        .then((following) => {
+      detectFollowing(prof)
+        .then(({ following, following_count }) => {
           sendResponse({
             ok: true,
             profile: {
@@ -479,11 +632,18 @@
               handle: prof.handle,
               display_name: prof.display_name,
               bio: prof.bio,
-              following
+              following,
+              following_count
             }
           });
         })
         .catch(() => {
+          const fallbackCount =
+            typeof prof.followingCount === "number" && prof.followingCount >= 0
+              ? prof.followingCount
+              : typeof followingTotal === "number" && followingTotal >= 0
+                ? followingTotal
+                : followingMap.size;
           sendResponse({
             ok: true,
             profile: {
@@ -491,7 +651,8 @@
               handle: prof.handle,
               display_name: prof.display_name,
               bio: prof.bio,
-              following: Array.from(followingMap.values()).slice(0, 40)
+              following: Array.from(followingMap.values()).slice(0, 40),
+              following_count: fallbackCount
             }
           });
         });
