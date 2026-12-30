@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "Radar App Scanner",
+  "version": "0.1.0",
+  "description": "Captures TikTok and Facebook Reels feed JSON metadata and sends batches to the Radar App Postgres API.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://www.tiktok.com/*",
+    "https://www.facebook.com/*",
+    "http://127.0.0.1:8787/*",
+    "http://localhost:8787/*"
+  ],
+  "externally_connectable": {
+    "matches": [
+      "http://127.0.0.1:8787/*",
+      "http://localhost:8787/*"
+    ]
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.tiktok.com/*",
+        "https://www.facebook.com/*"
+      ],
+      "js": [
+        "page_hook.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.tiktok.com/*",
+        "https://www.facebook.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "world": "ISOLATED",
+      "run_at": "document_idle"
+    }
+  ]
+}

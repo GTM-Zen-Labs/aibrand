@@ -1,0 +1,619 @@
+"""Thin PostgreSQL-backed API server for radar-app (Python stdlib + psycopg)."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import threading
+from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+APP_DIR = Path(__file__).resolve().parent
+REPO_ROOT = APP_DIR.parent
+TOOLS_DIR = REPO_ROOT / "tools"
+WEB_DIR = APP_DIR / "web"
+SCHEMA_PATH = APP_DIR / "schema.sql"
+
+for _p in (str(REPO_ROOT), str(TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from loop.viral_analyzer.collect.facebook.cdp_reels import extract_reels_from_graphql
+from loop.viral_analyzer.collect.tiktok.cdp_feed import extract_videos_from_payload
+
+DEFAULT_DSN = "postgresql://radar:radar@127.0.0.1:5433/radar"
+VALID_STATUSES = {"running", "paused_checkpoint", "done", "stopped"}
+
+
+def _load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k:
+            os.environ.setdefault(k, v)
+
+
+_load_dotenv(APP_DIR / ".env")
+
+
+def get_dsn() -> str:
+    return os.environ.get("RADAR_DATABASE_URL", DEFAULT_DSN)
+
+
+def _iso(val: Any) -> Any:
+    if isinstance(val, datetime):
+        return val.astimezone(timezone.utc).isoformat()
+    return val
+
+
+def _row_json(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if row is None:
+        return None
+    out: Dict[str, Any] = {}
+    for k, v in row.items():
+        if isinstance(v, datetime):
+            out[k] = _iso(v)
+        elif hasattr(v, "__float__") and type(v).__name__ == "Decimal":
+            out[k] = float(v)
+        else:
+            out[k] = v
+    return out
+
+
+def init_schema(pool: ConnectionPool) -> None:
+    sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+        conn.commit()
+
+
+def _parse_batch(platform: str, raw_payloads: Sequence[Any], items: Sequence[Any]) -> List[Dict[str, Any]]:
+    plat = (platform or "tiktok").strip().lower()
+    by_url: Dict[str, Dict[str, Any]] = {}
+
+    def _merge(rec: Dict[str, Any]) -> None:
+        url = str(rec.get("url") or "").strip()
+        if not url:
+            return
+        cur = by_url.get(url)
+        normalized = {
+            "url": url,
+            "video_id": str(rec.get("video_id") or ""),
+            "platform": str(rec.get("platform") or plat).strip().lower(),
+            "author_handle": str(rec.get("author_handle") or "").strip().lstrip("@"),
+            "author_name": str(rec.get("author_name") or "").strip(),
+            "author_url": str(rec.get("author_url") or "").strip(),
+            "author_followers": int(rec["author_followers"]) if rec.get("author_followers") is not None else None,
+            "caption": str(rec.get("caption") or "").strip(),
+            "views": max(0, int(rec.get("views") or 0)),
+            "likes": max(0, int(rec.get("likes") or 0)),
+            "comments": max(0, int(rec.get("comments") or 0)),
+            "shares": max(0, int(rec.get("shares") or 0)),
+            "duration_sec": float(rec["duration_sec"]) if rec.get("duration_sec") is not None else None,
+            "audio_title": str(rec.get("audio_title") or "").strip(),
+            "hashtags": list(rec.get("hashtags") or []) if isinstance(rec.get("hashtags"), list) else [],
+            "published_at": str(rec.get("creation_time") or rec.get("published_at") or ""),
+        }
+        if cur is None:
+            by_url[url] = normalized
+            return
+        for key in ("video_id", "author_handle", "author_name", "author_url", "caption", "audio_title", "published_at"):
+            if not cur[key] and normalized[key]:
+                cur[key] = normalized[key]
+        if cur["author_followers"] is None and normalized["author_followers"] is not None:
+            cur["author_followers"] = normalized["author_followers"]
+        if cur["duration_sec"] is None and normalized["duration_sec"] is not None:
+            cur["duration_sec"] = normalized["duration_sec"]
+        for m in ("views", "likes", "comments", "shares"):
+            cur[m] = max(cur[m], normalized[m])
+        if normalized["hashtags"]:
+            seen = set(cur["hashtags"])
+            for tag in normalized["hashtags"]:
+                if tag not in seen:
+                    seen.add(tag)
+                    cur["hashtags"].append(tag)
+
+    for raw in raw_payloads:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        parsed = (
+            extract_reels_from_graphql(raw, platform="facebook")
+            if plat == "facebook"
+            else extract_videos_from_payload(raw)
+        )
+        for rec in parsed:
+            if isinstance(rec, dict):
+                _merge(rec)
+
+    for it in items:
+        if isinstance(it, dict):
+            _merge(it)
+
+    return list(by_url.values())
+
+
+def ingest_batch(
+    pool: ConnectionPool,
+    run_id: str,
+    platform: str,
+    raw_payloads: Sequence[Any],
+    items: Sequence[Any],
+) -> Dict[str, Any]:
+    records = _parse_batch(platform, raw_payloads, items)
+    touched_creators: Dict[tuple[str, str], Dict[str, Any]] = {}
+
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            for r in records:
+                cur.execute(
+                    """
+                    INSERT INTO posts (
+                        url, video_id, platform, author_handle, author_name, author_url,
+                        author_followers, caption, views, likes, comments, shares,
+                        duration_sec, audio_title, hashtags, published_at,
+                        first_seen_at, last_seen_at, last_run_id
+                    ) VALUES (
+                        %(url)s, %(video_id)s, %(platform)s, %(author_handle)s, %(author_name)s, %(author_url)s,
+                        %(author_followers)s, %(caption)s, %(views)s, %(likes)s, %(comments)s, %(shares)s,
+                        %(duration_sec)s, %(audio_title)s, %(hashtags)s::jsonb, %(published_at)s,
+                        NOW(), NOW(), %(run_id)s
+                    )
+                    ON CONFLICT (url) DO UPDATE SET
+                        video_id = CASE WHEN EXCLUDED.video_id <> '' THEN EXCLUDED.video_id ELSE posts.video_id END,
+                        author_handle = CASE WHEN EXCLUDED.author_handle <> '' THEN EXCLUDED.author_handle ELSE posts.author_handle END,
+                        author_name = CASE WHEN EXCLUDED.author_name <> '' THEN EXCLUDED.author_name ELSE posts.author_name END,
+                        author_url = CASE WHEN EXCLUDED.author_url <> '' THEN EXCLUDED.author_url ELSE posts.author_url END,
+                        author_followers = COALESCE(EXCLUDED.author_followers, posts.author_followers),
+                        caption = CASE WHEN EXCLUDED.caption <> '' THEN EXCLUDED.caption ELSE posts.caption END,
+                        views = GREATEST(posts.views, EXCLUDED.views),
+                        likes = GREATEST(posts.likes, EXCLUDED.likes),
+                        comments = GREATEST(posts.comments, EXCLUDED.comments),
+                        shares = GREATEST(posts.shares, EXCLUDED.shares),
+                        duration_sec = COALESCE(EXCLUDED.duration_sec, posts.duration_sec),
+                        audio_title = CASE WHEN EXCLUDED.audio_title <> '' THEN EXCLUDED.audio_title ELSE posts.audio_title END,
+                        hashtags = CASE WHEN jsonb_array_length(EXCLUDED.hashtags) > 0 THEN EXCLUDED.hashtags ELSE posts.hashtags END,
+                        published_at = CASE WHEN EXCLUDED.published_at <> '' THEN EXCLUDED.published_at ELSE posts.published_at END,
+                        last_seen_at = NOW(),
+                        last_run_id = EXCLUDED.last_run_id
+                    """,
+                    {**r, "hashtags": json.dumps(r["hashtags"]), "run_id": run_id},
+                )
+                if r["author_handle"]:
+                    touched_creators[(r["platform"], r["author_handle"])] = r
+
+            for (c_plat, c_handle), sample in touched_creators.items():
+                cur.execute(
+                    """
+                    INSERT INTO creators (
+                        platform, handle, name, profile_url, followers, post_count, median_views, updated_at
+                    )
+                    SELECT
+                        %(platform)s,
+                        %(handle)s,
+                        %(name)s,
+                        %(profile_url)s,
+                        %(followers)s,
+                        COUNT(*)::int,
+                        COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY views), 0)::double precision,
+                        NOW()
+                    FROM posts
+                    WHERE platform = %(platform)s AND author_handle = %(handle)s
+                    ON CONFLICT (platform, handle) DO UPDATE SET
+                        name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE creators.name END,
+                        profile_url = CASE WHEN EXCLUDED.profile_url <> '' THEN EXCLUDED.profile_url ELSE creators.profile_url END,
+                        followers = COALESCE(EXCLUDED.followers, creators.followers),
+                        post_count = EXCLUDED.post_count,
+                        median_views = EXCLUDED.median_views,
+                        updated_at = NOW()
+                    """,
+                    {
+                        "platform": c_plat,
+                        "handle": c_handle,
+                        "name": sample["author_name"],
+                        "profile_url": sample["author_url"],
+                        "followers": sample["author_followers"],
+                    },
+                )
+
+            cur.execute(
+                """
+                UPDATE scan_runs
+                SET captured_count = (SELECT COUNT(*) FROM posts WHERE last_run_id = %s),
+                    updated_at = NOW()
+                WHERE id = %s
+                RETURNING captured_count
+                """,
+                (run_id, run_id),
+            )
+            row = cur.fetchone()
+            captured_count = int(row[0]) if row else 0
+        conn.commit()
+
+    return {
+        "run_id": run_id,
+        "parsed": len(records),
+        "upserted": len(records),
+        "captured_count": captured_count,
+    }
+
+
+def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTPRequestHandler]:
+    class RadarHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def end_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            super().end_headers()
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.end_headers()
+
+        def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> Dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path in ("/", "/index.html"):
+                html_path = web_dir / "index.html"
+                if not html_path.is_file():
+                    self._send_json(404, {"error": "web/index.html not found"})
+                    return
+                body = html_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/api/health":
+                try:
+                    with pool.connection() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute("SELECT 1")
+                            cur.fetchone()
+                    self._send_json(200, {"ok": True, "db": "ok"})
+                except Exception as exc:
+                    self._send_json(503, {"ok": False, "db": str(exc)})
+                return
+
+            if path == "/api/runs":
+                with pool.connection() as conn:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute(
+                            """
+                            SELECT id, platform, account_handle, topic, status,
+                                   target_posts, captured_count, last_error, created_at, updated_at
+                            FROM scan_runs
+                            ORDER BY created_at DESC
+                            LIMIT 50
+                            """
+                        )
+                        runs = [_row_json(r) for r in cur.fetchall()]
+                self._send_json(200, {"runs": runs})
+                return
+
+            if path == "/api/posts":
+                run_id = (qs.get("run_id") or [None])[0]
+                platform = (qs.get("platform") or [None])[0]
+                try:
+                    limit = max(1, min(500, int((qs.get("limit") or ["100"])[0])))
+                except ValueError:
+                    limit = 100
+
+                clauses: List[str] = []
+                params: List[Any] = []
+                if run_id:
+                    clauses.append("p.last_run_id = %s")
+                    params.append(run_id)
+                if platform:
+                    clauses.append("p.platform = %s")
+                    params.append(platform.strip().lower())
+                where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                params.append(limit)
+
+                with pool.connection() as conn:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute(
+                            f"""
+                            SELECT
+                                p.url, p.video_id, p.platform, p.author_handle, p.author_name,
+                                p.author_url, p.author_followers, p.caption, p.views, p.likes,
+                                p.comments, p.shares, p.duration_sec, p.audio_title, p.hashtags,
+                                p.published_at, p.first_seen_at, p.last_seen_at, p.last_run_id,
+                                c.median_views AS creator_median_views,
+                                c.post_count AS creator_post_count,
+                                CASE
+                                    WHEN COALESCE(c.median_views, 0) > 0
+                                    THEN ROUND((p.views::numeric / c.median_views::numeric), 2)
+                                    ELSE NULL
+                                END AS outlier_ratio
+                            FROM posts p
+                            LEFT JOIN creators c
+                              ON c.platform = p.platform AND c.handle = p.author_handle
+                            {where_sql}
+                            ORDER BY p.last_seen_at DESC
+                            LIMIT %s
+                            """,
+                            tuple(params),
+                        )
+                        posts = [_row_json(r) for r in cur.fetchall()]
+                self._send_json(200, {"posts": posts})
+                return
+
+            self._send_json(404, {"error": f"not found: {path}"})
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            try:
+                body = self._read_json()
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/runs":
+                platform = str(body.get("platform") or "tiktok").strip().lower()
+                if platform not in ("tiktok", "facebook"):
+                    self._send_json(400, {"error": "platform must be tiktok or facebook"})
+                    return
+                topic = str(body.get("topic") or "").strip()
+                account_handle = str(body.get("account_handle") or "").strip()
+                try:
+                    target_posts = max(1, min(1000, int(body.get("target_posts") or 50)))
+                except (TypeError, ValueError):
+                    target_posts = 50
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                run_id = f"{ts}_{platform}_{secrets.token_hex(2)}"
+                with pool.connection() as conn:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO scan_runs (id, platform, account_handle, topic, status, target_posts)
+                            VALUES (%s, %s, %s, %s, 'running', %s)
+                            RETURNING id, platform, account_handle, topic, status,
+                                      target_posts, captured_count, last_error, created_at, updated_at
+                            """,
+                            (run_id, platform, account_handle, topic, target_posts),
+                        )
+                        row = _row_json(cur.fetchone())
+                    conn.commit()
+                self._send_json(201, {"run": row})
+                return
+
+            if path.startswith("/api/runs/") and path.endswith("/status"):
+                run_id = path[len("/api/runs/") : -len("/status")].strip("/")
+                status = str(body.get("status") or "").strip().lower()
+                last_error = str(body.get("last_error") or "").strip()
+                if not run_id or status not in VALID_STATUSES:
+                    self._send_json(400, {"error": f"status must be one of {sorted(VALID_STATUSES)}"})
+                    return
+                with pool.connection() as conn:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute(
+                            """
+                            UPDATE scan_runs
+                            SET status = %s, last_error = %s, updated_at = NOW()
+                            WHERE id = %s
+                            RETURNING id, platform, account_handle, topic, status,
+                                      target_posts, captured_count, last_error, created_at, updated_at
+                            """,
+                            (status, last_error, run_id),
+                        )
+                        row = _row_json(cur.fetchone())
+                    conn.commit()
+                if row is None:
+                    self._send_json(404, {"error": "run not found"})
+                    return
+                self._send_json(200, {"run": row})
+                return
+
+            if path == "/api/ingest/batch":
+                run_id = str(body.get("run_id") or "").strip()
+                platform = str(body.get("platform") or "tiktok").strip().lower()
+                raw_payloads = body.get("raw_payloads") or []
+                items = body.get("items") or []
+                if not run_id:
+                    self._send_json(400, {"error": "run_id is required"})
+                    return
+                if not isinstance(raw_payloads, list) or not isinstance(items, list):
+                    self._send_json(400, {"error": "raw_payloads and items must be lists"})
+                    return
+                try:
+                    result = ingest_batch(pool, run_id, platform, raw_payloads, items)
+                except psycopg.errors.ForeignKeyViolation:
+                    self._send_json(404, {"error": f"run_id not found: {run_id}"})
+                    return
+                self._send_json(200, result)
+                return
+
+            self._send_json(404, {"error": f"not found: {path}"})
+
+    return RadarHandler
+
+
+def _http_json(url: str, method: str = "GET", payload: Optional[Dict[str, Any]] = None) -> tuple[int, Dict[str, Any]]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    req = Request(url, data=data, headers=headers, method=method)
+    with urlopen(req, timeout=10) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def run_check() -> int:
+    dsn = get_dsn()
+    pool = ConnectionPool(conninfo=dsn, min_size=1, max_size=4, open=True, kwargs={"autocommit": False})
+    init_schema(pool)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(pool))
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    created_runs: List[str] = []
+    created_urls: List[str] = []
+    created_creators: List[tuple[str, str]] = []
+
+    try:
+        with urlopen(f"{base}/", timeout=5) as resp:
+            assert resp.status == 200, f"GET / returned {resp.status}"
+
+        st, health = _http_json(f"{base}/api/health")
+        assert st == 200 and health.get("ok") is True, f"health failed: {health}"
+
+        st, tt_run_res = _http_json(f"{base}/api/runs", "POST", {"platform": "tiktok", "topic": "check", "target_posts": 10})
+        assert st == 201
+        tt_run_id = tt_run_res["run"]["id"]
+        created_runs.append(tt_run_id)
+
+        st, fb_run_res = _http_json(f"{base}/api/runs", "POST", {"platform": "facebook", "topic": "check", "target_posts": 10})
+        assert st == 201
+        fb_run_id = fb_run_res["run"]["id"]
+        created_runs.append(fb_run_id)
+
+        tt_raw = json.dumps({
+            "itemList": [{
+                "id": "7999999999000000001",
+                "desc": "Radar self-check #ai #radar",
+                "createTime": 1735531200,
+                "author": {"uniqueId": "__radar_check_tt__", "nickname": "Check TT"},
+                "authorStats": {"followerCount": 12000},
+                "stats": {"playCount": 1000, "diggCount": 50, "commentCount": 5, "shareCount": 2},
+                "video": {"duration": 18},
+            }]
+        })
+        st, ing1 = _http_json(f"{base}/api/ingest/batch", "POST", {"run_id": tt_run_id, "platform": "tiktok", "raw_payloads": [tt_raw]})
+        assert st == 200 and ing1["parsed"] == 1 and ing1["captured_count"] == 1, f"tt ing1 failed: {ing1}"
+
+        # Re-ingest same TikTok URL with higher views to verify GREATEST dedupe
+        tt_raw_hi = tt_raw.replace('"playCount": 1000', '"playCount": 2500')
+        st, ing2 = _http_json(f"{base}/api/ingest/batch", "POST", {"run_id": tt_run_id, "platform": "tiktok", "raw_payloads": [tt_raw_hi]})
+        assert st == 200 and ing2["captured_count"] == 1, f"tt dedupe failed: {ing2}"
+
+        st, tt_posts = _http_json(f"{base}/api/posts?run_id={tt_run_id}")
+        assert st == 200 and len(tt_posts["posts"]) == 1, f"tt posts failed: {tt_posts}"
+        p0 = tt_posts["posts"][0]
+        assert p0["views"] == 2500 and p0["outlier_ratio"] == 1.0, f"unexpected post: {p0}"
+        created_urls.append(p0["url"])
+        created_creators.append(("tiktok", "__radar_check_tt__"))
+
+        fb_raw = json.dumps({
+            "data": {
+                "node": {
+                    "id": "999999999900001",
+                    "url": "https://www.facebook.com/reel/999999999900001/",
+                    "message": {"text": "FB reel self-check #testing"},
+                    "owner": {"name": "Check FB", "id": "__radar_check_fb__"},
+                    "play_count": 4200,
+                    "reaction_count": {"count": 120},
+                    "comment_count": {"count": 14},
+                    "share_count": {"count": 9},
+                    "playable_duration_in_ms": 22000,
+                }
+            }
+        })
+        st, fb_ing = _http_json(f"{base}/api/ingest/batch", "POST", {"run_id": fb_run_id, "platform": "facebook", "raw_payloads": [fb_raw]})
+        assert st == 200 and fb_ing["parsed"] == 1 and fb_ing["captured_count"] == 1, f"fb ing failed: {fb_ing}"
+
+        st, fb_posts = _http_json(f"{base}/api/posts?run_id={fb_run_id}")
+        assert st == 200 and len(fb_posts["posts"]) == 1, f"fb posts failed: {fb_posts}"
+        fp0 = fb_posts["posts"][0]
+        created_urls.append(fp0["url"])
+        if fp0.get("author_handle"):
+            created_creators.append(("facebook", fp0["author_handle"]))
+
+        st, stat_res = _http_json(f"{base}/api/runs/{tt_run_id}/status", "POST", {"status": "done"})
+        assert st == 200 and stat_res["run"]["status"] == "done", f"status update failed: {stat_res}"
+
+        print(json.dumps({
+            "ok": True,
+            "tiktok_views_after_dedupe": p0["views"],
+            "tiktok_outlier_ratio": p0["outlier_ratio"],
+            "facebook_parsed": fb_ing["parsed"],
+            "db": "postgres",
+        }))
+        return 0
+    finally:
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                for u in created_urls:
+                    cur.execute("DELETE FROM posts WHERE url = %s", (u,))
+                for plat, handle in created_creators:
+                    cur.execute("DELETE FROM creators WHERE platform = %s AND handle = %s", (plat, handle))
+                for rid in created_runs:
+                    cur.execute("DELETE FROM scan_runs WHERE id = %s", (rid,))
+            conn.commit()
+        server.shutdown()
+        server.server_close()
+        pool.close()
+
+
+def serve(host: str = "127.0.0.1", port: int = 8787) -> None:
+    pool = ConnectionPool(conninfo=get_dsn(), min_size=1, max_size=8, open=True, kwargs={"autocommit": False})
+    init_schema(pool)
+    server = ThreadingHTTPServer((host, port), make_handler(pool))
+    print(f"radar-app server listening on http://{host}:{port} (postgres: {get_dsn().split('@')[-1]})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        pool.close()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="radar-app PostgreSQL API server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("RADAR_PORT", "8787")))
+    parser.add_argument("--check", action="store_true", help="Run end-to-end API + Postgres self-check")
+    args = parser.parse_args(argv)
+    if args.check:
+        return run_check()
+    serve(host=args.host, port=args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
