@@ -25,13 +25,17 @@ _LOGIN_TEXT_MARKERS = (
     "đăng nhập để tiếp tục",
     "đăng nhập vào facebook",
 )
-_CHALLENGE_URL_MARKERS = ("/checkpoint", "two_step_verification", "/challenge/")
+_CHALLENGE_URL_MARKERS = ("/checkpoint", "two_step_verification", "/challenge/", "/verify")
 _CHALLENGE_TEXT_MARKERS = (
     "security check",
     "verify you are human",
     "confirm your identity",
     "xác minh danh tính",
     "kiểm tra bảo mật",
+    "drag the slider",
+    "verify to continue",
+    "kéo thanh trượt",
+    "xác minh để tiếp tục",
     "captcha",
     "arkose",
     "recaptcha",
@@ -174,9 +178,15 @@ class CDPClient:
                 for tgt in targets:
                     if isinstance(tgt, dict) and tgt.get("type") == "page" and tgt.get("webSocketDebuggerUrl"):
                         return str(tgt["webSocketDebuggerUrl"])
-                for tgt in targets:
-                    if isinstance(tgt, dict) and tgt.get("webSocketDebuggerUrl"):
-                        return str(tgt["webSocketDebuggerUrl"])
+                # Chrome may expose only service_worker targets briefly on startup; open a page tab.
+                try:
+                    req = urllib.request.Request(f"{base}/json/new?about:blank", method="PUT")
+                    with urllib.request.urlopen(req, timeout=2.0) as nresp:
+                        created = json.loads(nresp.read().decode("utf-8"))
+                    if isinstance(created, dict) and created.get("webSocketDebuggerUrl"):
+                        return str(created["webSocketDebuggerUrl"])
+                except Exception as nexc:
+                    last_err = nexc
             except Exception as exc:
                 last_err = exc
             time.sleep(0.35)
@@ -272,6 +282,7 @@ def _ensure_browser(
         f"--user-data-dir={profile_dir}",
         "--no-first-run",
         "--no-default-browser-check",
+        "--password-store=basic",
     ]
     use_headless = (
         config.headless
@@ -283,7 +294,6 @@ def _ensure_browser(
             "--headless=new",
             "--disable-gpu",
             "--disable-dev-shm-usage",
-            "--password-store=basic",
             "--window-size=1280,900",
         ])
     if channel.proxy_server:

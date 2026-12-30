@@ -15,7 +15,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="video_engine edit", description="Video editing techniques")
     parser.add_argument(
         "technique",
-        choices=["effects", "normalize", "lighting", "lip-sync", "surface"],
+        choices=["effects", "workflow", "normalize", "lighting", "lip-sync", "surface"],
         help="Editing technique to run",
     )
     parser.add_argument("args", nargs=argparse.REMAINDER, help="Arguments passed to the technique CLI")
@@ -26,6 +26,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .surface import cli as surface_cli
 
         return surface_cli.main(rest)
+
+    if parsed.technique == "workflow":
+        from .workflows import cli as workflow_cli
+
+        return workflow_cli.main(rest)
 
     if parsed.technique == "effects":
         old_argv = sys.argv

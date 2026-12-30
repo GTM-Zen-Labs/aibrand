@@ -35,6 +35,10 @@ class CollectPackageTests(unittest.TestCase):
         self.assertTrue(hasattr(facebook, "cdp_reels"))
         self.assertFalse(hasattr(facebook.interactions, "METHODS"))
         self.assertFalse(hasattr(facebook.interactions, "act"))
+        self.assertTrue(hasattr(tiktok, "cdp_feed"))
+        self.assertTrue(hasattr(tiktok, "interactions"))
+        self.assertFalse(hasattr(tiktok.interactions, "METHODS"))
+        self.assertFalse(hasattr(tiktok.interactions, "act"))
 
     def test_no_upward_research_imports(self) -> None:
         collect_dir = Path(collect.__file__).resolve().parent
@@ -115,9 +119,9 @@ class CollectPackageTests(unittest.TestCase):
         self.assertTrue(hasattr(content_48h_research.collect, "fetch_target_reels"))
         self.assertTrue(hasattr(channel_research.collect, "fetch_channel_videos"))
         self.assertIs(inflow_research.collect.CDPClient, cdp.CDPClient)
-        self.assertIs(inflow_research.collect.collect_channel_inflow, facebook.cdp_reels.fetch_inflow_via_cdp)
+        self.assertTrue(callable(inflow_research.collect.collect_channel_inflow))
         self.assertIs(inflow_research.collect.enrich_candidates_via_cdp, facebook.cdp_reels.enrich_reels_via_cdp)
-        self.assertIs(inflow_research.interactions.follow_pages, facebook.interactions.follow_pages_via_cdp)
+        self.assertTrue(callable(inflow_research.interactions.follow_pages))
         self.assertIs(outlier_research.collect.normalize_comments, facebook.comments.normalize_comments)
         self.assertTrue(callable(celebrity_research.collect.build_platform_requests))
 

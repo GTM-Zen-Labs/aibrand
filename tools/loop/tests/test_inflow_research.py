@@ -938,6 +938,247 @@ class TestInflowResearch(unittest.TestCase):
             self.assertAlmostEqual(_quiet_sleep_seconds(ts_0230, "1-5"), 9000.0, delta=1.0)
             self.assertEqual(_quiet_sleep_seconds(ts_2330, "1-5"), 0.0)
 
+    def test_extract_tiktok_item_list_payload(self) -> None:
+        raw = json.dumps({
+            "itemList": [
+                {
+                    "id": "7456789012345678901",
+                    "desc": "Giấy ảnh 230g khổ 79x109 giá sỉ #giayin #mucin",
+                    "createTime": 1735000000,
+                    "author": {
+                        "uniqueId": "shopgiayin",
+                        "nickname": "Shop Giấy In",
+                    },
+                    "authorStats": {"followerCount": 12400},
+                    "stats": {
+                        "playCount": 54321,
+                        "diggCount": 1200,
+                        "commentCount": 88,
+                        "shareCount": 45,
+                    },
+                    "video": {"duration": 22, "playAddr": "https://v.tiktok.com/fake"},
+                    "challenges": [{"title": "giayanh"}, {"title": "giayin"}],
+                }
+            ]
+        })
+        from loop.viral_analyzer.collect.tiktok.cdp_feed import extract_videos_from_payload
+
+        reels = extract_videos_from_payload(raw)
+        self.assertEqual(len(reels), 1)
+        r = reels[0]
+        self.assertEqual(r["video_id"], "7456789012345678901")
+        self.assertEqual(r["url"], "https://www.tiktok.com/@shopgiayin/video/7456789012345678901")
+        self.assertEqual(r["platform"], "tiktok")
+        self.assertEqual(r["caption"], "Giấy ảnh 230g khổ 79x109 giá sỉ #giayin #mucin")
+        self.assertEqual(r["author_handle"], "shopgiayin")
+        self.assertEqual(r["author_url"], "https://www.tiktok.com/@shopgiayin")
+        self.assertEqual(r["author_followers"], 12400)
+        self.assertEqual(r["views"], 54321)
+        self.assertEqual(r["likes"], 1200)
+        self.assertEqual(r["comments"], 88)
+        self.assertEqual(r["shares"], 45)
+        self.assertEqual(r["hashtags"], ["giayin", "mucin", "giayanh"])
+        self.assertEqual(r["duration_sec"], 22.0)
+        self.assertEqual(r["creation_time"], 1735000000)
+
+    def test_tiktok_follow_and_like_selectors(self) -> None:
+        from loop.viral_analyzer.research.inflow.interactions import (
+            follow_page_on_channel,
+            like_reel_on_channel,
+        )
+
+        ch = ChannelSpec(channel_id="tt_test", topic="paper_selling", platform="tiktok", cdp_port=9224)
+        cfg = InflowConfig(channels=[ch], max_workers=1)
+
+        class _MockTTFollow:
+            def __init__(self) -> None:
+                self.clicked = False
+
+            def call(self, method: str, params=None, timeout: float = 10.0):
+                if method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseReleased":
+                    self.clicked = True
+                if method == "Runtime.evaluate":
+                    label = "Following" if self.clicked else "Follow"
+                    return {
+                        "result": {
+                            "value": {
+                                "url": "https://www.tiktok.com/@shopgiayin",
+                                "body": "",
+                                "btns": [
+                                    {
+                                        "aria": "",
+                                        "text": label,
+                                        "e2e": "follow-button",
+                                        "rect": {"left": 100, "top": 120, "width": 80, "height": 32},
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                return {}
+
+            def close(self) -> None:
+                pass
+
+        res_follow = follow_page_on_channel(
+            ch,
+            "https://www.tiktok.com/@shopgiayin",
+            cfg,
+            cdp_factory=lambda _ws: _MockTTFollow(),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(res_follow["status"], "followed")
+
+        class _MockTTLike:
+            def __init__(self) -> None:
+                self.clicked = False
+
+            def call(self, method: str, params=None, timeout: float = 10.0):
+                if method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseReleased":
+                    self.clicked = True
+                if method == "Runtime.evaluate":
+                    return {
+                        "result": {
+                            "value": {
+                                "url": "https://www.tiktok.com/@shopgiayin/video/7456789012345678901",
+                                "body": "",
+                                "aria": [],
+                                "btns": [
+                                    {
+                                        "aria": "",
+                                        "pressed": "true" if self.clicked else "false",
+                                        "e2e": "like-icon",
+                                        "rect": {"left": 800, "top": 400, "width": 44, "height": 44},
+                                    }
+                                ],
+                            }
+                        }
+                    }
+                return {}
+
+            def close(self) -> None:
+                pass
+
+        res_like = like_reel_on_channel(
+            ch,
+            "https://www.tiktok.com/@shopgiayin/video/7456789012345678901",
+            cfg,
+            cdp_factory=lambda _ws: _MockTTLike(),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(res_like["status"], "liked")
+
+    def test_tiktok_frame_clip_and_frame_path_on_non_liked_status(self) -> None:
+        import base64
+        from loop.viral_analyzer.research.inflow.interactions import like_reel_on_channel
+
+        ch = ChannelSpec(channel_id="tt_test", topic="paper_selling", platform="tiktok", cdp_port=9224)
+        cfg = InflowConfig(channels=[ch], max_workers=1)
+        expected_clip = {"x": 360, "y": 20, "width": 405, "height": 720, "scale": 1}
+        fake_b64 = base64.b64encode(b"\xff\xd8\xff\xe0FAKEJPEG").decode("ascii")
+
+        for mode, expected_status in (("already_liked", "already_liked"), ("button_not_found", "button_not_found")):
+            captured_params: list[dict] = []
+
+            class _MockClipCDP:
+                def call(self, method: str, params=None, timeout: float = 10.0):
+                    if method == "Runtime.evaluate":
+                        expr = (params or {}).get("expression") or ""
+                        if "pickLargest('video')" in expr:
+                            return {"result": {"value": expected_clip}}
+                        btns = (
+                            [{"aria": "", "pressed": "true", "e2e": "like-icon", "rect": {"left": 800, "top": 400, "width": 44, "height": 44}}]
+                            if mode == "already_liked"
+                            else []
+                        )
+                        return {"result": {"value": {"url": "https://www.tiktok.com/@u/video/1", "body": "", "btns": btns}}}
+                    if method == "Page.captureScreenshot":
+                        captured_params.append(dict(params or {}))
+                        return {"data": fake_b64}
+                    return {}
+
+                def close(self) -> None:
+                    pass
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out_jpg = Path(tmp) / "frame.jpg"
+                res = like_reel_on_channel(
+                    ch,
+                    "https://www.tiktok.com/@u/video/1",
+                    cfg,
+                    cdp_factory=lambda _ws: _MockClipCDP(),
+                    sleep_fn=lambda _s: None,
+                    capture_frame_path=out_jpg,
+                    capture_at_sec=0.0,
+                )
+                self.assertEqual(res["status"], expected_status)
+                self.assertEqual(res.get("frame_path"), str(out_jpg))
+                self.assertTrue(out_jpg.is_file())
+                self.assertEqual(captured_params[0].get("clip"), expected_clip)
+
+    def test_tiktok_parse_and_harvest_comments(self) -> None:
+        from loop.viral_analyzer.collect.tiktok.interactions import parse_comments_payload
+        from loop.viral_analyzer.research.inflow.interactions import like_reel_on_channel
+
+        raw = json.dumps({
+            "comments": [
+                {"text": "Giá sỉ bao nhiêu ạ?", "digg_count": 3, "reply_comment_total": 4, "create_time": 1735000010, "user": {"unique_id": "shop_a", "nickname": "Shop A"}},
+                {"text": "Giấy đẹp quá", "digg_count": 5, "reply_comment_total": 0, "create_time": 1735000020, "user": {"unique_id": "shop_b", "nickname": "Shop B"}},
+                {"text": "Giá sỉ bao nhiêu ạ?", "digg_count": 3, "reply_comment_total": 4, "create_time": 1735000010, "user": {"unique_id": "shop_a", "nickname": "Shop A"}},
+            ]
+        })
+        parsed = parse_comments_payload(raw)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["handle"], "shop_a")
+        self.assertEqual(parsed[0]["likes"], 3)
+        self.assertEqual(parsed[0]["replies"], 4)
+        self.assertEqual(parsed[1]["handle"], "shop_b")
+
+        ch = ChannelSpec(channel_id="tt_test", topic="paper_selling", platform="tiktok", cdp_port=9224)
+        cfg = InflowConfig(channels=[ch], max_workers=1)
+
+        class _MockCommentCDP:
+            def __init__(self) -> None:
+                self._sent = False
+
+            def call(self, method: str, params=None, timeout: float = 10.0):
+                if method == "Runtime.evaluate":
+                    return {
+                        "result": {
+                            "value": {
+                                "url": "https://www.tiktok.com/@u/video/1",
+                                "body": "",
+                                "btns": [{"aria": "", "pressed": "true", "e2e": "like-icon", "rect": {"left": 800, "top": 400, "width": 44, "height": 44}}],
+                            }
+                        }
+                    }
+                if method == "Network.getResponseBody":
+                    return {"body": raw, "base64Encoded": False}
+                return {}
+
+            def poll_events(self, wait_sec: float = 0.25):
+                if self._sent:
+                    return []
+                self._sent = True
+                return [
+                    {"method": "Network.responseReceived", "params": {"requestId": "c1", "response": {"url": "https://www.tiktok.com/api/comment/list/?aweme_id=1"}}},
+                    {"method": "Network.loadingFinished", "params": {"requestId": "c1"}},
+                ]
+
+            def close(self) -> None:
+                pass
+
+        res = like_reel_on_channel(
+            ch,
+            "https://www.tiktok.com/@u/video/1",
+            cfg,
+            cdp_factory=lambda _ws: _MockCommentCDP(),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(res["status"], "already_liked")
+        self.assertEqual(len(res.get("user_comments") or []), 2)
+        self.assertEqual(res["user_comments"][0]["text"], "Giá sỉ bao nhiêu ạ?")
+
 
 if __name__ == "__main__":
     unittest.main()

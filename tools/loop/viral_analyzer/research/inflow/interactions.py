@@ -1,22 +1,109 @@
-"""Browser CDP interaction facade (delegates to collect.facebook.interactions)."""
+"""Browser CDP interaction facade (dispatches by channel.platform)."""
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
-from typing import Optional, Sequence
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from loop.viral_analyzer.collect.facebook.interactions import (
-    follow_page_via_cdp as follow_page_on_channel,
-    follow_pages_via_cdp as follow_pages,
-    like_reel_via_cdp as like_reel_on_channel,
-    like_reels_via_cdp as like_reels,
-)
+from loop.viral_analyzer.collect.facebook import interactions as _fb_interactions
+from loop.viral_analyzer.collect.tiktok import interactions as _tt_interactions
 from loop.viral_analyzer.research.inflow.config import (
     InflowConfig,
     load_channels_config,
 )
+
+
+def _platform_interactions(channel: Any) -> Any:
+    if str(getattr(channel, "platform", "facebook")).strip().lower() == "tiktok":
+        return _tt_interactions
+    return _fb_interactions
+
+
+def follow_page_on_channel(
+    channel: Any,
+    target_url: str,
+    config: Any,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    return _platform_interactions(channel).follow_page_via_cdp(channel, target_url, config, **kwargs)
+
+
+def like_reel_on_channel(
+    channel: Any,
+    reel_url: str,
+    config: Any,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    return _platform_interactions(channel).like_reel_via_cdp(channel, reel_url, config, **kwargs)
+
+
+def follow_pages(
+    channels: Sequence[Any],
+    target_urls: Optional[Sequence[str]],
+    config: Any,
+    *,
+    cdp_factory: Optional[Callable[[str], Any]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> List[Dict[str, Any]]:
+    """Follow `target_urls` (or each channel's `follow_pages`) across channels."""
+    explicit_urls = [str(u).strip() for u in (target_urls or ()) if str(u).strip()]
+    if not channels:
+        return []
+
+    def _run_channel(ch: Any) -> List[Dict[str, Any]]:
+        urls = explicit_urls or list(ch.follow_pages)
+        out: List[Dict[str, Any]] = []
+        for idx, target_url in enumerate(urls):
+            if idx > 0:
+                sleep_fn(1.5)
+            res = follow_page_on_channel(ch, target_url, config, cdp_factory=cdp_factory, sleep_fn=sleep_fn)
+            out.append(res)
+            if res.get("status") in {"auth_required", "challenge_detected"}:
+                break
+        return out
+
+    workers = max(1, min(config.max_workers, len(channels)))
+    results: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for ch_results in ex.map(_run_channel, channels):
+            results.extend(ch_results)
+    return results
+
+
+def like_reels(
+    channels: Sequence[Any],
+    reel_urls_by_channel: Dict[str, Sequence[str]],
+    config: Any,
+    *,
+    cdp_factory: Optional[Callable[[str], Any]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> List[Dict[str, Any]]:
+    """Like each channel's target reel URLs in parallel across distinct profiles."""
+    if not channels:
+        return []
+
+    def _run_channel(ch: Any) -> List[Dict[str, Any]]:
+        urls = [str(u).strip() for u in (reel_urls_by_channel.get(ch.channel_id) or ()) if str(u).strip()]
+        out: List[Dict[str, Any]] = []
+        for idx, reel_url in enumerate(urls):
+            if idx > 0:
+                sleep_fn(1.5)
+            res = like_reel_on_channel(ch, reel_url, config, cdp_factory=cdp_factory, sleep_fn=sleep_fn)
+            out.append(res)
+            if res.get("status") in {"auth_required", "challenge_detected"}:
+                break
+        return out
+
+    workers = max(1, min(config.max_workers, len(channels)))
+    results: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for ch_results in ex.map(_run_channel, channels):
+            results.extend(ch_results)
+    return results
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

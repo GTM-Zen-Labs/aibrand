@@ -343,5 +343,42 @@ class TestEditAnalyzeGenerate(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"CLI failed for {args}: {res.stderr}")
 
 
+    def test_edit_workflows_talking_head(self) -> None:
+        from tools.video_engine.edit.workflows import build_workflow_config, list_workflows
+
+        self.assertIn("talking-head", list_workflows())
+        base = {
+            "input_video": "in.mp4",
+            "output_video": "out.mp4",
+            "video_width": 360,
+            "video_height": 640,
+            "video_duration": 20.0,
+            "thumbnail_lines": ["HOOK", "SUB"],
+            "seam_times": [9.96],
+            "alignment_json": "align.json",
+            "bgm_file": "bgm.mp3",
+            "outro_poster": "outro.png",
+        }
+        for required in ("thumbnail_lines", "alignment_json", "outro_poster"):
+            bad = dict(base)
+            bad.pop(required)
+            with self.assertRaises(ValueError):
+                build_workflow_config("talking-head", bad)
+
+        cfg = build_workflow_config("talking-head", base)
+        self.assertEqual(
+            [e["type"] for e in cfg["effects"]],
+            ["hook_card", "transition", "subtitles", "sfx", "bgm"],
+        )
+        self.assertEqual(cfg["effects"][0]["start"], 0.0)
+        self.assertEqual(cfg["effects"][0]["fade_in"], 0.0)
+        self.assertEqual(cfg["effects"][1]["kind"], "blur")
+        self.assertEqual(
+            [ev["sound"] for ev in cfg["effects"][3]["events"]],
+            ["pop", "whoosh", "ding"],
+        )
+        self.assertEqual(cfg["outro_poster"]["image"], "outro.png")
+
+
 if __name__ == "__main__":
     unittest.main()

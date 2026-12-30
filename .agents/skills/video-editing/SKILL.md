@@ -18,6 +18,7 @@ description: "Create, analyze, and edit videos using the centralized tools/video
 | Video translation & subtitle overlay | For translating foreign on-screen subtitles into Vietnamese, follow `workflows/vietnamese-video-translation.md`. |
 | Reel talking head & voice cloning | For downloading social reels, extracting clean talking head assets, and provisioning ElevenLabs instant voice cloning, follow `workflows/reel-talking-head-voice-extraction.md`. |
 | Avatar UGC video synthesis | Use `uv run python -m tools.video_engine generate` (`run`, `prompt`, `check`) alongside `sound tts`, `edit lip-sync`, `edit lighting`, and `edit normalize`, following `workflows/avatar-ugc-synthesis.md`. |
+| Talking-head & composable Lego edit workflows | Use `uv run python -m tools.video_engine edit workflow talking-head --params <PARAMS.json> [--dry-run] [--vscode]` (under `tools/video_engine/edit/workflows/`). Enforces 0s thumbnail banner, seam blur transitions, kinetic running words, SFX (`pop`/`whoosh`/`ding`), optional BGM, and final CTA banner (`outro_poster` / `cta_banner`) as an ordered Lego `"effects": [...]` array. |
 | Long-form multi-clip UGC & reference edit replication | Use `uv run python -m tools.video_engine edit effects <config.json>` per `workflows/ugc-effect-editing-workflow.md` and `workflows/reference-edit-replication.md`. |
 | App feature & information reels | Follow `workflows/app-feature-showcase-reel.md` and `workflows/information-reel.md`. |
 | Code-generated animation reels | For 2D/3D code-generated vertical animation reels (using shared `kit/`), follow `workflows/<name>/SKILL.md` (`breakdown`, `dan-koe`, `graph`, `kurzgesagt`, `low-poly`, `map-route`, `minecraft`, `minimalistic-graphics`, `stick-figure`, `zach-3d-films`, `zach-d-films`). |
@@ -37,6 +38,7 @@ description: "Create, analyze, and edit videos using the centralized tools/video
 | Synthesize ElevenLabs `eleven_v3` TTS | `uv run python -m tools.video_engine sound tts --voice-id <ID> --text "<TEXT>" --work-dir <DIR>` |
 | Pick or download BGM | `uv run python -m tools.video_engine sound pick --query <QUERY>` / `sound download <OUT_DIR> <QUERY_OR_URL>` |
 | Render multi-scene AI video | `uv run python -m tools.video_engine generate run <CONFIG.json>` (`generate check` for self-test) |
+| Run composable Lego edit workflow | `uv run python -m tools.video_engine edit workflow talking-head --params <PARAMS.json> [--dry-run] [--vscode]` (`edit workflow --list` / `--check`) |
 | Apply stackable JSON effects & captions | `uv run python -m tools.video_engine edit effects <EFFECTS_CONFIG.json>` (`--check` for self-test) |
 | Harmonize lighting across scenes | `uv run python -m tools.video_engine edit lighting --config <CONFIG.json>` (`--check` for self-test) |
 | Track lip movement & clause bounds | `uv run python -m tools.video_engine edit lip-sync --config <CONFIG.json>` |
@@ -53,7 +55,7 @@ description: "Create, analyze, and edit videos using the centralized tools/video
 | Verify captured resources | Visually inspect every captured web screenshot or downloaded image with `read_file` before rendering. |
 | Plan | Resolve template/brand via `motion resolve` and `brand validate`. Keep each trial in a separate directory under `local/`. |
 | Verify structure (wireframe) | Before editing or rendering a new video, verify the `1080x1920` band split, beat sequence, and safe zones in `references/wireframe_preview.html` + `wireframe_preview.json` (`node references/preview.js`, see `references/WIREFRAME_README.md`). |
-| Render & Post | Render via HyperFrames (`npx --yes hyperframes render`) or `generate run`, apply `edit effects`, and finalize with `edit normalize`. |
+| Render & Post | Render via HyperFrames (`npx --yes hyperframes render`) or `generate run`, run `edit workflow <name> --params <PARAMS.json>` (or `edit effects` for custom stacks), and finalize with `edit normalize`. |
 | Verify | Probe the encoded MP4 (`analyze probe`) and inspect representative frames with `read_file` across all canvas zones. |
 | Template file (mandatory) | Every final video folder **must** live under `local/AI Branding/video/<page_or_slug>/` with `final.mp4`, `template.json`, and `caption.md` (never `work/` or temp files), and sync via `bash scripts/gdrive_sync.sh`. |
 | Social caption hygiene (mandatory) | Write `caption.md` and every published social caption as **plain text only** — NEVER include Markdown (`**bold**`, `*italic*`, `__underline__`, `` `code` ``, `# Heading`, `[label](url)`) or em/en dashes (`—`, `–`, which read as AI-generated). Facebook/Instagram/TikTok render literal asterisks. Use `•` bullets, commas/periods, emojis, and line breaks instead, and assert none of those tokens remain before posting. |

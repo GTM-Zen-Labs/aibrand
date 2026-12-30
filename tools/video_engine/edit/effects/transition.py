@@ -30,6 +30,14 @@ def apply_transition(cfg: dict, ctx) -> None:
     elif kind == "fade_out":
         st = max(0.0, float(cfg.get("start", cfg.get("time", max(0.0, ctx.duration - dur)))))
         ctx.v_filters.append(f"{ctx.cur_v}fade=t=out:st={st:.3f}:d={dur:.3f}:color={color}{out_lbl}")
+    elif kind == "blur":
+        t = max(0.0, float(cfg.get("time", cfg.get("start", 0.0))))
+        sigma = max(1.0, float(cfg.get("sigma", 14.0)))
+        t0 = max(0.0, t - dur / 2.0)
+        t1 = t + dur / 2.0
+        ctx.v_filters.append(
+            f"{ctx.cur_v}gblur=sigma={sigma:.1f}:enable='between(t,{t0:.3f},{t1:.3f})'{out_lbl}"
+        )
     else:
         raise ValueError(f"Unsupported transition kind: {kind!r}")
 

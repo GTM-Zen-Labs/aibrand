@@ -819,9 +819,11 @@ function normalizeInflow(inflow) {
     const id = String(r.video_id || r.url || Math.random());
     if (seen.has(id)) return;
     seen.add(id);
+    const rawPlat = String(r.platform || ((r.url || "").toLowerCase().includes("tiktok.com") ? "tiktok" : "facebook")).toLowerCase();
+    const platLabel = rawPlat === "tiktok" ? "TikTok" : (rawPlat === "youtube" ? "YouTube" : (rawPlat === "instagram" ? "Instagram" : "Facebook"));
     out.push({
       id,
-      platform: "Facebook",
+      platform: platLabel,
       group: (r.channels && r.channels.join(", ")) || topicName || "inflow",
       handle: r.author_handle || "unknown",
       title: r.caption || "(no caption)",
@@ -1618,6 +1620,22 @@ function renderStrategyBar() {
   bar.querySelectorAll("button[data-page]").forEach(btn => {
     btn.addEventListener("click", () => {
       state.pageId = btn.dataset.page;
+      const page = getSelectedPage();
+      if (page && state.data) {
+        const chId = (page.resolved_strategy && page.resolved_strategy.inflow_channel_id) || page.inflow_channel_id || page.page_id;
+        const wMatch = (state.data.inflow_warmup_runs || []).find(r => r.channel_id === chId || r.handle === page.handle);
+        const rMatch = (state.data.inflow_runs || []).find(r => (r.id || "").includes(chId));
+        const nextWarmup = wMatch ? wMatch.id : null;
+        const nextRun = rMatch ? rMatch.id : null;
+        if (nextWarmup !== state.warmupRunId || nextRun !== state.runId) {
+          state.warmupRunId = nextWarmup;
+          state.runId = nextRun;
+          loadData(state.runId, state.trendRunId, state.contentRunId, state.warmupRunId).catch(err => {
+            document.getElementById("statusLine").textContent = "Error: " + err.message;
+          });
+          return;
+        }
+      }
       populateFilterDropdowns();
       renderAll();
     });
@@ -2059,9 +2077,16 @@ function renderKeywordContentView(kc) {
 function renderInflowWarmupView(d) {
   const el = document.getElementById("inflowWarmupView");
   if (!el) return;
-  const w = d ? d.inflow_warmup : null;
+  const page = getSelectedPage();
+  const pageChId = page ? ((page.resolved_strategy && page.resolved_strategy.inflow_channel_id) || page.inflow_channel_id || page.page_id) : "";
+  const pageTopic = page ? (page.topic || (page.resolved_strategy && page.resolved_strategy.content_strategy) || "") : "";
+  let w = d ? d.inflow_warmup : null;
+  if (w && page && w.channel_id !== pageChId && w.handle !== page.handle) {
+    w = null;
+  }
   const wRuns = (d && d.inflow_warmup_runs) || [];
-  const topics = (d && d.inflow && d.inflow.topics) || {};
+  const allTopics = (d && d.inflow && d.inflow.topics) || {};
+  const topics = (page && pageTopic && allTopics[pageTopic]) ? { [pageTopic]: allTopics[pageTopic] } : allTopics;
 
   const hotKw = [];
   const risingCreators = [];
@@ -2114,14 +2139,24 @@ function renderInflowWarmupView(d) {
       </tr>
     `).join("");
 
+    const renderCommentsDetails = (comments) => {
+      if (!Array.isArray(comments) || !comments.length) return "";
+      const itemsHtml = comments.slice(0, 12).map(c => {
+        const who = c.handle ? `@${c.handle}` : (c.author || "user");
+        return `<div class="comment-item"><strong>${escapeHtml(who)}</strong> <span style="color:var(--muted);font-size:11px">♥ ${fmtNum(c.likes || 0)} · 💬 ${fmtNum(c.replies || 0)}</span><div>${escapeHtml(c.text || "")}</div></div>`;
+      }).join("");
+      return `<details class="deep" style="margin-top:6px"><summary>View ${comments.length} harvested comment${comments.length === 1 ? "" : "s"}</summary>${itemsHtml}</details>`;
+    };
+
     const sub = state.warmupSubTab || "liked";
     let subTable = "";
     if (sub === "liked") {
-      subTable = `<div class="table-wrap" style="max-height:360px;overflow:auto"><table>
+      subTable = `<div class="table-wrap" style="max-height:420px;overflow:auto"><table>
         <thead><tr><th>#</th><th>Score</th><th>Author</th><th>Caption</th><th>Likes</th><th>Comments</th><th>Shares</th><th>Status</th><th>Link</th></tr></thead>
         <tbody>${liked.map(it => {
           const u = safeUrl(it.url);
-          return `<tr><td>${escapeHtml(it.session_num)}</td><td><span class="badge-pill good">${escapeHtml(it.score)}</span></td><td>${escapeHtml(it.author_handle || "—")}</td><td>${escapeHtml((it.caption || "").slice(0, 110))}</td><td>${fmtNum(it.likes || 0)}</td><td>${fmtNum(it.comments || 0)}</td><td>${fmtNum(it.shares || 0)}</td><td>${escapeHtml(it.status || "—")}</td><td>${u ? `<a href="${escapeHtml(u)}" target="_blank" rel="noopener">Open</a>` : "—"}</td></tr>`;
+          const commentsHtml = renderCommentsDetails(it.user_comments);
+          return `<tr><td>${escapeHtml(it.session_num)}</td><td><span class="badge-pill good">${escapeHtml(it.score)}</span></td><td>${escapeHtml(it.author_handle || "—")}</td><td>${escapeHtml((it.caption || "").slice(0, 110))}${commentsHtml}</td><td>${fmtNum(it.likes || 0)}</td><td>${fmtNum(it.comments || 0)}</td><td>${fmtNum(it.shares || 0)}</td><td>${escapeHtml(it.status || "—")}</td><td>${u ? `<a href="${escapeHtml(u)}" target="_blank" rel="noopener">Open</a>` : "—"}</td></tr>`;
         }).join("") || `<tr><td colspan="9" style="color:var(--muted)">No liked reels yet.</td></tr>`}</tbody>
       </table></div>`;
     } else if (sub === "frames") {
@@ -2139,6 +2174,7 @@ function renderInflowWarmupView(d) {
               <span style="font-size:11px;color:var(--muted)">S${escapeHtml(it.session_num)} · ${escapeHtml(it.author_handle || "—")}</span>
             </div>
             <div style="font-size:12px;line-height:1.35;color:var(--ink);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml((it.caption || "").slice(0, 110))}</div>
+            ${renderCommentsDetails(it.user_comments)}
             <div style="font-size:11px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;margin-top:auto">
               <span>♥ ${fmtNum(it.likes || 0)} · 💬 ${fmtNum(it.comments || 0)} · ↗ ${fmtNum(it.shares || 0)}</span>
               ${u ? `<a href="${escapeHtml(u)}" target="_blank" rel="noopener">Open</a>` : ""}

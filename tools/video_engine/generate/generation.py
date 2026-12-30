@@ -105,7 +105,7 @@ def build_prompt(
 ) -> str:
     cam = scene.get("camera") or cfg.get("camera", "")
     env = scene.get("environment") or cfg.get("environment", "")
-    subj = (
+    subj = scene.get("subject") or (
         cfg.get("subject_first_scene", "")
         if is_first_scene
         else "Exact continuation from the starting frame. " + cfg.get("subject_continuation", "")
@@ -213,13 +213,13 @@ def render_scene(
         model=resolved_model,
     )
     base_dir = Path(cfg.get("_base_dir", PROJECT_DIR))
-    is_first = idx == 1
+    use_refs = (idx == 1) or bool(scene.get("independent"))
     ref_paths, ref_roles = resolve_scene_refs(
-        cfg, scene, is_first_scene=is_first, base_dir=base_dir, is_wan=use_wan
+        cfg, scene, is_first_scene=use_refs, base_dir=base_dir, is_wan=use_wan
     )
 
     first_frame: Path | None = None
-    if not is_first:
+    if not use_refs:
         assert prev_video is not None and prev_video.exists(), f"Missing previous scene video for Scene {idx}"
         first_frame = work_dir / f"scene{idx - 1}_end.jpg"
         subprocess.run(
@@ -227,14 +227,14 @@ def render_scene(
             check=True,
         )
 
-    prompt = build_prompt(cfg, scene, is_first_scene=is_first, ref_roles=ref_roles)
+    prompt = build_prompt(cfg, scene, is_first_scene=use_refs, ref_roles=ref_roles)
     fallback_prompt = (
-        build_prompt(cfg, scene, is_first_scene=is_first, safe_fallback=True, ref_roles=ref_roles)
+        build_prompt(cfg, scene, is_first_scene=use_refs, safe_fallback=True, ref_roles=ref_roles)
         if "safe_fallback" in cfg
         else None
     )
 
-    task_label = ("reference" if ref_paths else "text_to_video") if is_first else "image_to_video"
+    task_label = ("reference" if ref_paths else "text_to_video") if use_refs else "image_to_video"
     print(f"  [Scene {idx}] Generating {scene_duration} clip on {resolved_model} ({resolution}, task={task_label})...")
 
     backend = wan if use_wan else omni
@@ -245,7 +245,7 @@ def render_scene(
         aspect_ratio=aspect_ratio,
         duration=scene_duration,
         resolution=resolution,
-        ref_images=ref_paths if is_first else None,
+        ref_images=ref_paths if use_refs else None,
         first_frame=first_frame,
         fallback_prompt=fallback_prompt,
         cfg=cfg,
@@ -422,11 +422,12 @@ def print_prompts(
             quality or scene.get("quality") or cfg.get("quality") or default_q,
             model=resolved_model,
         )
+        use_refs = (idx == 1) or bool(scene.get("independent"))
         _, ref_roles = resolve_scene_refs(
-            cfg, scene, is_first_scene=(idx == 1), base_dir=base_dir, is_wan=use_wan
+            cfg, scene, is_first_scene=use_refs, base_dir=base_dir, is_wan=use_wan
         )
         print(f"=== Scene {idx} ({resolved_model}, {dur}, {res}) ===")
-        print(build_prompt(cfg, scene, is_first_scene=(idx == 1), ref_roles=ref_roles))
+        print(build_prompt(cfg, scene, is_first_scene=use_refs, ref_roles=ref_roles))
         print()
 
 

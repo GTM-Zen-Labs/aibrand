@@ -3,7 +3,7 @@
 import re
 
 from loop.viral_analyzer.collect.platforms import PlatformSpec
-from loop.viral_analyzer.collect.tiktok import channel, content, keyword_search
+from loop.viral_analyzer.collect.tiktok import cdp_feed, channel, content, interactions, keyword_search
 
 PLATFORM_SPEC = PlatformSpec(
     name="tiktok",
@@ -36,4 +36,4 @@ PLATFORM_SPEC = PlatformSpec(
     fetch_headers_fn=channel.fetch_headers,
 )
 
-__all__ = ["PLATFORM_SPEC", "channel", "content", "keyword_search"]
+__all__ = ["PLATFORM_SPEC", "cdp_feed", "channel", "content", "interactions", "keyword_search"]

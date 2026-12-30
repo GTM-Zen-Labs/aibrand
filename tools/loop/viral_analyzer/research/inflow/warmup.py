@@ -27,10 +27,10 @@ from loop.viral_analyzer.research.inflow.interactions import (
 )
 
 VIBE_CRITERIA = [
-    "Completely off-vibe (cooking, drama, comedy, sports, politics, generic quotes, unrelated ads or entertainment).",
-    "Vague tech/clickbait without practical AI teaching value.",
-    "Relevant AI news, tips, or AI tool showcase fitting the target niche.",
-    "Direct practical tutorial, prompt guide, or hands-on workflow teaching matching the target niche.",
+    "Completely off-vibe (unrelated entertainment, drama, comedy, sports, politics, or generic spam).",
+    "Loosely adjacent or vague mention without real relevance to the target niche.",
+    "Relevant content, tips, showcase, or creator fitting the target niche.",
+    "Strong direct match: core products, practical tutorials, workflows, or peer sellers in the target niche.",
 ]
 
 _CHALLENGE_STATUSES = {"auth_required", "challenge_detected"}
@@ -498,7 +498,12 @@ def run_warmup(
                         res = like_impl(channel, item["url"], interact_cfg)
                     status = str(res.get("status") or "unknown")
                     item["likes"] = max(int(item.get("likes") or 0), int(res.get("likes") or 0))
-                    item["comments"] = max(int(item.get("comments") or 0), int(res.get("comments") or 0))
+                    harvested_comments = res.get("user_comments") or []
+                    item["comments"] = max(
+                        int(item.get("comments") or 0),
+                        int(res.get("comments") or 0),
+                        len(harvested_comments),
+                    )
                     item["shares"] = max(int(item.get("shares") or 0), int(res.get("shares") or 0))
                     entry = {
                         "session_num": session_num,
@@ -511,6 +516,7 @@ def run_warmup(
                         "score": item["score"],
                         "status": status,
                         "frame_path": res.get("frame_path"),
+                        "user_comments": harvested_comments,
                         "error": res.get("error"),
                     }
                     state["liked"].append(entry)

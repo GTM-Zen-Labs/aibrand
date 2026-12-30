@@ -1,4 +1,4 @@
-"""Facade re-exporting consolidated CDP & Facebook Reels collectors plus offline snapshot loader."""
+"""Facade re-exporting consolidated CDP & platform collectors plus offline snapshot loader."""
 
 from __future__ import annotations
 
@@ -25,8 +25,18 @@ from loop.viral_analyzer.collect.facebook.cdp_reels import (
     _pick_text,
     enrich_reels_via_cdp as enrich_candidates_via_cdp,
     extract_reels_from_graphql,
-    fetch_inflow_via_cdp as collect_channel_inflow,
+    fetch_inflow_via_cdp as _fb_collect_channel_inflow,
 )
+from loop.viral_analyzer.collect.tiktok.cdp_feed import (
+    fetch_inflow_via_cdp as _tt_collect_channel_inflow,
+)
+
+
+def collect_channel_inflow(channel: Any, config: Any, **kwargs: Any) -> Dict[str, Any]:
+    """Dispatch inflow collection to the channel's platform CDP collector."""
+    if str(getattr(channel, "platform", "facebook")).strip().lower() == "tiktok":
+        return _tt_collect_channel_inflow(channel, config, **kwargs)
+    return _fb_collect_channel_inflow(channel, config, **kwargs)
 
 
 def load_snapshots_from_path(path: Path) -> List[Dict[str, Any]]:
