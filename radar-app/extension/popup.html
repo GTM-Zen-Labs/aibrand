@@ -149,6 +149,35 @@
     min-height: 14px;
   }
   .footer { margin-top: 8px; display: grid; }
+  .auth-gate {
+    display: grid;
+    gap: 10px;
+    padding: 14px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    text-align: center;
+  }
+  .auth-gate p { margin: 0; font-size: 12px; color: var(--muted); }
+  .auth-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    padding: 6px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 11px;
+  }
+  .auth-bar span {
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
@@ -157,46 +186,58 @@
     <span id="statusPill" class="pill">idle</span>
   </div>
 
-  <div class="detect-bar">
-    <div style="min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">
-      <strong id="detectedPlatform">Auto-detecting…</strong>
-      <span id="detectedProfile" style="color:var(--muted)"></span>
-    </div>
-    <button id="btnDetect" class="btn-xs" type="button" style="flex-shrink:0">↻ Detect</button>
+  <div id="authGate" class="auth-gate hidden">
+    <p>Sign in required to use Radar Scanner.</p>
+    <button id="btnSignIn" class="btn-start" type="button">Sign in on Dashboard</button>
   </div>
 
-  <div class="card">
-    <div class="row">
-      <label>Duration (min)
-        <input id="durationMin" type="number" min="0.5" max="180" step="0.5" value="5" />
+  <div id="authBar" class="auth-bar hidden">
+    <span id="authEmail"></span>
+    <button id="btnSignOut" class="btn-xs btn-stop" type="button">Sign out</button>
+  </div>
+
+  <div id="scannerBody" class="hidden">
+    <div class="detect-bar">
+      <div style="min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">
+        <strong id="detectedPlatform">Auto-detecting…</strong>
+        <span id="detectedProfile" style="color:var(--muted)"></span>
+      </div>
+      <button id="btnDetect" class="btn-xs" type="button" style="flex-shrink:0">↻ Detect</button>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <label>Duration (min)
+          <input id="durationMin" type="number" min="0.5" max="180" step="0.5" value="5" />
+        </label>
+        <label class="check">
+          <input id="autoEngage" type="checkbox" checked />
+          Auto Like &amp; Follow
+        </label>
+      </div>
+      <label>Profile Style (read-only &mdash; edit on dashboard)
+        <div id="profileStyle" class="style-view">No profile style saved yet. Scan &amp; save on the dashboard.</div>
       </label>
-      <label class="check">
-        <input id="autoEngage" type="checkbox" checked />
-        Auto Like &amp; Follow
-      </label>
+      <div class="btns">
+        <button id="btnStart" class="btn-start" type="button">Start Scan</button>
+        <button id="btnStop" class="btn-stop" type="button" disabled>Stop Scan</button>
+      </div>
     </div>
-    <label>Profile Style (read-only &mdash; edit on dashboard)
-      <div id="profileStyle" class="style-view">No profile style saved yet. Scan &amp; save on the dashboard.</div>
-    </label>
-    <div class="btns">
-      <button id="btnStart" class="btn-start" type="button">Start Scan</button>
-      <button id="btnStop" class="btn-stop" type="button" disabled>Stop Scan</button>
-    </div>
-  </div>
 
-  <div id="checkpointBox" class="checkpoint">
-    <div><strong>Checkpoint detected.</strong> Complete verification in the tab, then resume.</div>
-    <div class="btns">
-      <button id="btnFocus" class="btn-warn" type="button">Focus Tab</button>
-      <button id="btnResume" class="btn-start" type="button">Resume</button>
+    <div id="checkpointBox" class="checkpoint">
+      <div><strong>Checkpoint detected.</strong> Complete verification in the tab, then resume.</div>
+      <div class="btns">
+        <button id="btnFocus" class="btn-warn" type="button">Focus Tab</button>
+        <button id="btnResume" class="btn-start" type="button">Resume</button>
+      </div>
     </div>
-  </div>
 
-  <div class="stats">
-    <div class="stat"><div class="k">Timer</div><div class="v" id="timerText">00:00</div></div>
-    <div class="stat"><div class="k">Posts</div><div class="v" id="capturedText">0</div></div>
-    <div class="stat"><div class="k">Liked</div><div class="v" id="likedText">0</div></div>
-    <div class="stat"><div class="k">Followed</div><div class="v" id="followedText">0</div></div>
+    <div class="stats">
+      <div class="stat"><div class="k">Timer</div><div class="v" id="timerText">00:00</div></div>
+      <div class="stat"><div class="k">Posts</div><div class="v" id="capturedText">0</div></div>
+      <div class="stat"><div class="k">Liked</div><div class="v" id="likedText">0</div></div>
+      <div class="stat"><div class="k">Followed</div><div class="v" id="followedText">0</div></div>
+    </div>
   </div>
 
   <div id="errText" class="err"></div>

@@ -17,6 +17,8 @@ from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -388,6 +390,29 @@ def get_dsn() -> str:
     return os.environ.get("RADAR_DATABASE_URL", DEFAULT_DSN)
 
 
+_GOOGLE_AUTH_REQUEST = google_requests.Request()
+
+
+def _get_firebase_project_id() -> str:
+    return (
+        os.environ.get("FIREBASE_PROJECT_ID")
+        or os.environ.get("VITE_FIREBASE_PROJECT_ID")
+        or ""
+    ).strip()
+
+
+def _verify_firebase_id_token(token: str) -> Dict[str, str]:
+    project_id = _get_firebase_project_id()
+    if not project_id:
+        raise RuntimeError("Firebase auth not configured on server (missing FIREBASE_PROJECT_ID)")
+    claims = google_id_token.verify_firebase_token(token, _GOOGLE_AUTH_REQUEST, audience=project_id)
+    uid = str(claims.get("uid") or claims.get("user_id") or claims.get("sub") or "").strip()
+    if not uid:
+        raise ValueError("Token missing uid")
+    email = str(claims.get("email") or "").strip().lower()
+    return {"uid": uid, "email": email}
+
+
 def _iso(val: Any) -> Any:
     if isinstance(val, datetime):
         return val.astimezone(timezone.utc).isoformat()
@@ -483,6 +508,7 @@ def _parse_batch(platform: str, raw_payloads: Sequence[Any], items: Sequence[Any
 
 def ingest_batch(
     pool: ConnectionPool,
+    owner_uid: str,
     run_id: str,
     platform: str,
     raw_payloads: Sequence[Any],
@@ -497,17 +523,17 @@ def ingest_batch(
                 cur.execute(
                     """
                     INSERT INTO posts (
-                        url, video_id, platform, author_handle, author_name, author_url,
+                        owner_uid, url, video_id, platform, author_handle, author_name, author_url,
                         author_followers, caption, views, likes, comments, shares,
                         duration_sec, audio_title, hashtags, published_at,
                         first_seen_at, last_seen_at, last_run_id
                     ) VALUES (
-                        %(url)s, %(video_id)s, %(platform)s, %(author_handle)s, %(author_name)s, %(author_url)s,
+                        %(owner_uid)s, %(url)s, %(video_id)s, %(platform)s, %(author_handle)s, %(author_name)s, %(author_url)s,
                         %(author_followers)s, %(caption)s, %(views)s, %(likes)s, %(comments)s, %(shares)s,
                         %(duration_sec)s, %(audio_title)s, %(hashtags)s::jsonb, %(published_at)s,
                         NOW(), NOW(), %(run_id)s
                     )
-                    ON CONFLICT (url) DO UPDATE SET
+                    ON CONFLICT (owner_uid, url) DO UPDATE SET
                         video_id = CASE WHEN EXCLUDED.video_id <> '' THEN EXCLUDED.video_id ELSE posts.video_id END,
                         author_handle = CASE WHEN EXCLUDED.author_handle <> '' THEN EXCLUDED.author_handle ELSE posts.author_handle END,
                         author_name = CASE WHEN EXCLUDED.author_name <> '' THEN EXCLUDED.author_name ELSE posts.author_name END,
@@ -525,7 +551,7 @@ def ingest_batch(
                         last_seen_at = NOW(),
                         last_run_id = EXCLUDED.last_run_id
                     """,
-                    {**r, "hashtags": json.dumps(r["hashtags"]), "run_id": run_id},
+                    {**r, "owner_uid": owner_uid, "hashtags": json.dumps(r["hashtags"]), "run_id": run_id},
                 )
                 if r["author_handle"]:
                     touched_creators[(r["platform"], r["author_handle"])] = r
@@ -534,9 +560,10 @@ def ingest_batch(
                 cur.execute(
                     """
                     INSERT INTO creators (
-                        platform, handle, name, profile_url, followers, post_count, median_views, updated_at
+                        owner_uid, platform, handle, name, profile_url, followers, post_count, median_views, updated_at
                     )
                     SELECT
+                        %(owner_uid)s,
                         %(platform)s,
                         %(handle)s,
                         %(name)s,
@@ -546,8 +573,8 @@ def ingest_batch(
                         COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY views), 0)::double precision,
                         NOW()
                     FROM posts
-                    WHERE platform = %(platform)s AND author_handle = %(handle)s
-                    ON CONFLICT (platform, handle) DO UPDATE SET
+                    WHERE owner_uid = %(owner_uid)s AND platform = %(platform)s AND author_handle = %(handle)s
+                    ON CONFLICT (owner_uid, platform, handle) DO UPDATE SET
                         name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE creators.name END,
                         profile_url = CASE WHEN EXCLUDED.profile_url <> '' THEN EXCLUDED.profile_url ELSE creators.profile_url END,
                         followers = COALESCE(EXCLUDED.followers, creators.followers),
@@ -556,6 +583,7 @@ def ingest_batch(
                         updated_at = NOW()
                     """,
                     {
+                        "owner_uid": owner_uid,
                         "platform": c_plat,
                         "handle": c_handle,
                         "name": sample["author_name"],
@@ -567,12 +595,12 @@ def ingest_batch(
             cur.execute(
                 """
                 UPDATE scan_runs
-                SET captured_count = (SELECT COUNT(*) FROM posts WHERE last_run_id = %s),
+                SET captured_count = (SELECT COUNT(*) FROM posts WHERE owner_uid = %s AND last_run_id = %s),
                     updated_at = NOW()
-                WHERE id = %s
+                WHERE id = %s AND owner_uid = %s
                 RETURNING captured_count
                 """,
-                (run_id, run_id),
+                (owner_uid, run_id, run_id, owner_uid),
             )
             row = cur.fetchone()
             captured_count = int(row[0]) if row else 0
@@ -586,7 +614,13 @@ def ingest_batch(
     }
 
 
-def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    pool: ConnectionPool,
+    web_dir: Path = WEB_DIR,
+    token_verifier: Any = None,
+) -> type[BaseHTTPRequestHandler]:
+    verify_token = token_verifier or _verify_firebase_id_token
+
     class RadarHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -594,8 +628,30 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
         def end_headers(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
             super().end_headers()
+
+        def _authenticate(self) -> Optional[Dict[str, str]]:
+            auth_hdr = self.headers.get("Authorization") or ""
+            if not auth_hdr.startswith("Bearer "):
+                self._send_json(401, {"error": "Authentication required"})
+                return None
+            token = auth_hdr[7:].strip()
+            if not token:
+                self._send_json(401, {"error": "Authentication required"})
+                return None
+            try:
+                user = verify_token(token)
+            except RuntimeError as exc:
+                self._send_json(503, {"error": str(exc)})
+                return None
+            except Exception:
+                self._send_json(401, {"error": "Invalid or expired auth token"})
+                return None
+
+            email = str(user.get("email") or "").strip().lower()
+            uid = str(user.get("uid") or "").strip()
+            return {"uid": uid, "email": email, "owner": email or uid}
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
@@ -653,6 +709,8 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
+                if target == index_path:
+                    self.send_header("Cache-Control", "no-cache")
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -668,6 +726,15 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                     self._send_json(503, {"ok": False, "db": str(exc)})
                 return
 
+            user = self._authenticate()
+            if user is None:
+                return
+            owner_uid = user["owner"]
+
+            if path == "/api/me":
+                self._send_json(200, {"uid": user["uid"], "email": user["email"]})
+                return
+
             if path == "/api/runs":
                 with pool.connection() as conn:
                     with conn.cursor(row_factory=dict_row) as cur:
@@ -676,12 +743,14 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                             SELECT id, platform, account_handle, topic, status,
                                    target_posts, duration_sec, ends_at, profile_style,
                                    captured_count, liked_count, followed_count,
-                                   (SELECT COUNT(*) FROM posts p WHERE p.last_run_id = scan_runs.id AND p.vibe_score IS NOT NULL) AS assessed_count,
+                                   (SELECT COUNT(*) FROM posts p WHERE p.owner_uid = scan_runs.owner_uid AND p.last_run_id = scan_runs.id AND p.vibe_score IS NOT NULL) AS assessed_count,
                                    last_error, created_at, updated_at
                             FROM scan_runs
+                            WHERE owner_uid = %s
                             ORDER BY created_at DESC
                             LIMIT 50
-                            """
+                            """,
+                            (owner_uid,),
                         )
                         runs = [_row_json(r) for r in cur.fetchall()]
                 self._send_json(200, {"runs": runs})
@@ -694,9 +763,11 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                             """
                             SELECT platform, handle, display_name, bio, following_json, style_description, updated_at
                             FROM profiles
+                            WHERE owner_uid = %s
                             ORDER BY updated_at DESC
                             LIMIT 50
-                            """
+                            """,
+                            (owner_uid,),
                         )
                         profiles = [_row_json(r) for r in cur.fetchall()]
                 self._send_json(200, {"profiles": profiles})
@@ -710,15 +781,15 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                 except ValueError:
                     limit = 100
 
-                clauses: List[str] = []
-                params: List[Any] = []
+                clauses: List[str] = ["p.owner_uid = %s"]
+                params: List[Any] = [owner_uid]
                 if run_id:
                     clauses.append("p.last_run_id = %s")
                     params.append(run_id)
                 if platform:
                     clauses.append("p.platform = %s")
                     params.append(platform.strip().lower())
-                where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                where_sql = f"WHERE {' AND '.join(clauses)}"
                 params.append(limit)
 
                 with pool.connection() as conn:
@@ -741,7 +812,7 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                                 END AS outlier_ratio
                             FROM posts p
                             LEFT JOIN creators c
-                              ON c.platform = p.platform AND c.handle = p.author_handle
+                              ON c.owner_uid = p.owner_uid AND c.platform = p.platform AND c.handle = p.author_handle
                             {where_sql}
                             ORDER BY p.last_seen_at DESC
                             LIMIT %s
@@ -757,6 +828,11 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+
+            user = self._authenticate()
+            if user is None:
+                return
+            owner_uid = user["owner"]
 
             try:
                 body = self._read_json()
@@ -786,8 +862,8 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                     with conn.cursor(row_factory=dict_row) as cur:
                         if not profile_style and account_handle:
                             cur.execute(
-                                "SELECT style_description FROM profiles WHERE platform = %s AND handle = %s",
-                                (platform, account_handle),
+                                "SELECT style_description FROM profiles WHERE owner_uid = %s AND platform = %s AND handle = %s",
+                                (owner_uid, platform, account_handle),
                             )
                             prow = cur.fetchone()
                             if prow and prow.get("style_description"):
@@ -795,11 +871,11 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                         cur.execute(
                             """
                             INSERT INTO scan_runs (
-                                id, platform, account_handle, topic, status,
+                                id, owner_uid, platform, account_handle, topic, status,
                                 target_posts, duration_sec, ends_at, profile_style
                             )
                             VALUES (
-                                %s, %s, %s, %s, 'running',
+                                %s, %s, %s, %s, %s, 'running',
                                 %s, %s, NOW() + make_interval(secs => %s), %s
                             )
                             RETURNING id, platform, account_handle, topic, status,
@@ -807,7 +883,7 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                                       captured_count, liked_count, followed_count,
                                       last_error, created_at, updated_at
                             """,
-                            (run_id, platform, account_handle, topic, target_posts, duration_sec, duration_sec, profile_style),
+                            (run_id, owner_uid, platform, account_handle, topic, target_posts, duration_sec, duration_sec, profile_style),
                         )
                         row = _row_json(cur.fetchone())
                     conn.commit()
@@ -839,9 +915,9 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                     with conn.cursor(row_factory=dict_row) as cur:
                         cur.execute(
                             """
-                            INSERT INTO profiles (platform, handle, display_name, bio, following_json, style_description, updated_at)
-                            VALUES (%s, %s, %s, %s, %s::jsonb, %s, NOW())
-                            ON CONFLICT (platform, handle) DO UPDATE SET
+                            INSERT INTO profiles (owner_uid, platform, handle, display_name, bio, following_json, style_description, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, NOW())
+                            ON CONFLICT (owner_uid, platform, handle) DO UPDATE SET
                                 display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE profiles.display_name END,
                                 bio = CASE WHEN EXCLUDED.bio <> '' THEN EXCLUDED.bio ELSE profiles.bio END,
                                 following_json = CASE
@@ -859,6 +935,7 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                             RETURNING platform, handle, display_name, bio, following_json, style_description, updated_at
                             """,
                             (
+                                owner_uid,
                                 platform,
                                 handle,
                                 display_name,
@@ -888,8 +965,8 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                     with pool.connection() as conn:
                         with conn.cursor() as cur:
                             cur.execute(
-                                "SELECT style_description FROM profiles WHERE platform = %s AND handle = %s",
-                                (platform, profile_handle),
+                                "SELECT style_description FROM profiles WHERE owner_uid = %s AND platform = %s AND handle = %s",
+                                (owner_uid, platform, profile_handle),
                             )
                             prow = cur.fetchone()
                             if prow and prow[0]:
@@ -913,15 +990,22 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                 with pool.connection() as conn:
                     with conn.cursor() as cur:
                         cur.execute(
+                            "SELECT 1 FROM scan_runs WHERE id = %s AND owner_uid = %s",
+                            (run_id, owner_uid),
+                        )
+                        if cur.fetchone() is None:
+                            self._send_json(404, {"error": "run not found"})
+                            return
+                        cur.execute(
                             """
-                            INSERT INTO posts (url, platform, frame_data_url, last_run_id, last_seen_at)
-                            VALUES (%s, %s, %s, %s, NOW())
-                            ON CONFLICT (url) DO UPDATE SET
+                            INSERT INTO posts (owner_uid, url, platform, frame_data_url, last_run_id, last_seen_at)
+                            VALUES (%s, %s, %s, %s, %s, NOW())
+                            ON CONFLICT (owner_uid, url) DO UPDATE SET
                                 frame_data_url = EXCLUDED.frame_data_url,
                                 last_seen_at = NOW(),
                                 last_run_id = EXCLUDED.last_run_id
                             """,
-                            (url, platform, frame_data_url, run_id),
+                            (owner_uid, url, platform, frame_data_url, run_id),
                         )
                     conn.commit()
                 self._send_json(200, {"ok": True, "url": url})
@@ -942,11 +1026,18 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                 with pool.connection() as conn:
                     with conn.cursor(row_factory=dict_row) as cur:
                         cur.execute(
+                            "SELECT 1 FROM scan_runs WHERE id = %s AND owner_uid = %s",
+                            (run_id, owner_uid),
+                        )
+                        if cur.fetchone() is None:
+                            self._send_json(404, {"error": "run not found"})
+                            return
+                        cur.execute(
                             """
                             INSERT INTO posts (
-                                url, platform, vibe_score, liked, followed, assessed_for_profile, last_run_id, last_seen_at
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
-                            ON CONFLICT (url) DO UPDATE SET
+                                owner_uid, url, platform, vibe_score, liked, followed, assessed_for_profile, last_run_id, last_seen_at
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+                            ON CONFLICT (owner_uid, url) DO UPDATE SET
                                 vibe_score = COALESCE(EXCLUDED.vibe_score, posts.vibe_score),
                                 liked = posts.liked OR EXCLUDED.liked,
                                 followed = posts.followed OR EXCLUDED.followed,
@@ -957,24 +1048,24 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                                 last_seen_at = NOW(),
                                 last_run_id = EXCLUDED.last_run_id
                             """,
-                            (url, platform, score_val, liked, followed, profile_handle, run_id),
+                            (owner_uid, url, platform, score_val, liked, followed, profile_handle, run_id),
                         )
                         cur.execute(
                             """
                             UPDATE scan_runs
-                            SET liked_count = (SELECT COUNT(*) FROM posts WHERE last_run_id = %s AND liked = TRUE),
-                                followed_count = (SELECT COUNT(*) FROM posts WHERE last_run_id = %s AND followed = TRUE),
-                                captured_count = (SELECT COUNT(*) FROM posts WHERE last_run_id = %s),
+                            SET liked_count = (SELECT COUNT(*) FROM posts WHERE owner_uid = %s AND last_run_id = %s AND liked = TRUE),
+                                followed_count = (SELECT COUNT(*) FROM posts WHERE owner_uid = %s AND last_run_id = %s AND followed = TRUE),
+                                captured_count = (SELECT COUNT(*) FROM posts WHERE owner_uid = %s AND last_run_id = %s),
                                 updated_at = NOW()
-                            WHERE id = %s
+                            WHERE id = %s AND owner_uid = %s
                             RETURNING captured_count, liked_count, followed_count
                             """,
-                            (run_id, run_id, run_id, run_id),
+                            (owner_uid, run_id, owner_uid, run_id, owner_uid, run_id, run_id, owner_uid),
                         )
                         cnt = cur.fetchone() or {"captured_count": 0, "liked_count": 0, "followed_count": 0}
                         cur.execute(
-                            "SELECT COUNT(*) AS assessed_count FROM posts WHERE last_run_id = %s AND vibe_score IS NOT NULL",
-                            (run_id,),
+                            "SELECT COUNT(*) AS assessed_count FROM posts WHERE owner_uid = %s AND last_run_id = %s AND vibe_score IS NOT NULL",
+                            (owner_uid, run_id),
                         )
                         arow = cur.fetchone() or {"assessed_count": 0}
                     conn.commit()
@@ -1000,13 +1091,13 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                             """
                             UPDATE scan_runs
                             SET status = %s, last_error = %s, updated_at = NOW()
-                            WHERE id = %s
+                            WHERE id = %s AND owner_uid = %s
                             RETURNING id, platform, account_handle, topic, status,
                                       target_posts, duration_sec, ends_at, profile_style,
                                       captured_count, liked_count, followed_count,
                                       last_error, created_at, updated_at
                             """,
-                            (status, last_error, run_id),
+                            (status, last_error, run_id, owner_uid),
                         )
                         row = _row_json(cur.fetchone())
                     conn.commit()
@@ -1027,8 +1118,17 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                 if not isinstance(raw_payloads, list) or not isinstance(items, list):
                     self._send_json(400, {"error": "raw_payloads and items must be lists"})
                     return
+                with pool.connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT 1 FROM scan_runs WHERE id = %s AND owner_uid = %s",
+                            (run_id, owner_uid),
+                        )
+                        if cur.fetchone() is None:
+                            self._send_json(404, {"error": f"run_id not found: {run_id}"})
+                            return
                 try:
-                    result = ingest_batch(pool, run_id, platform, raw_payloads, items)
+                    result = ingest_batch(pool, owner_uid, run_id, platform, raw_payloads, items)
                 except psycopg.errors.ForeignKeyViolation:
                     self._send_json(404, {"error": f"run_id not found: {run_id}"})
                     return
@@ -1040,23 +1140,48 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
     return RadarHandler
 
 
-def _http_json(url: str, method: str = "GET", payload: Optional[Dict[str, Any]] = None) -> tuple[int, Dict[str, Any]]:
+def _http_json(
+    url: str,
+    method: str = "GET",
+    payload: Optional[Dict[str, Any]] = None,
+    token: Optional[str] = None,
+) -> tuple[int, Dict[str, Any]]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    headers: Dict[str, str] = {}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = Request(url, data=data, headers=headers, method=method)
+    with urlopen(req, timeout=10) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
     req = Request(url, data=data, headers=headers, method=method)
     with urlopen(req, timeout=10) as resp:
         return resp.status, json.loads(resp.read().decode("utf-8"))
 
 
 def run_check() -> int:
+    from urllib.error import HTTPError
+
     dsn = get_dsn()
     pool = ConnectionPool(conninfo=dsn, min_size=1, max_size=4, open=True, kwargs={"autocommit": False})
     init_schema(pool)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(pool))
+
+    def _test_verifier(token: str) -> Dict[str, str]:
+        if token == "tok-alice":
+            return {"uid": "__radar_check_alice__", "email": "__radar_check_alice__@example.com"}
+        if token == "tok-bob":
+            return {"uid": "__radar_check_bob__", "email": "__radar_check_bob__@example.com"}
+        raise ValueError("invalid test token")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(pool, token_verifier=_test_verifier))
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{port}"
+    tok_alice = "tok-alice"
+    tok_bob = "tok-bob"
+    alice_uid = "__radar_check_alice__@example.com"
 
     created_runs: List[str] = []
     created_urls: List[str] = []
@@ -1068,6 +1193,13 @@ def run_check() -> int:
 
         st, health = _http_json(f"{base}/api/health")
         assert st == 200 and health.get("ok") is True, f"health failed: {health}"
+
+        # Unauthenticated request must fail closed with 401
+        try:
+            _http_json(f"{base}/api/profiles")
+            raise AssertionError("expected 401 for unauthenticated /api/profiles")
+        except HTTPError as exc:
+            assert exc.code == 401, f"expected 401, got {exc.code}"
 
         st, prof_res = _http_json(
             f"{base}/api/profiles/sync",
@@ -1082,6 +1214,7 @@ def run_check() -> int:
                     {"handle": "workflow_lab", "name": "Workflow Lab", "signature": "SaaS automation workflows"},
                 ],
             },
+            token=tok_alice,
         )
         assert st == 200 and prof_res["profile"]["handle"] == "__radar_check_profile__", f"profile sync failed: {prof_res}"
         assert "ai_builder" in prof_res["profile"]["style_description"], f"expected derived style from following: {prof_res}"
@@ -1098,6 +1231,7 @@ def run_check() -> int:
                     {"handle": "llm_ops", "name": "LLM Ops", "signature": "AI agents and evals"},
                 ],
             },
+            token=tok_alice,
         )
         assert st == 200 and "llm_ops" in prof_recomp["profile"]["style_description"], f"recompute_style failed: {prof_recomp}"
 
@@ -1109,6 +1243,7 @@ def run_check() -> int:
                 "handle": "__radar_check_profile__",
                 "style_description": "AI tools and automation workflow",
             },
+            token=tok_alice,
         )
         assert st == 200 and prof_override["profile"]["style_description"] == "AI tools and automation workflow", f"style override failed: {prof_override}"
 
@@ -1121,6 +1256,7 @@ def run_check() -> int:
                 "topic": "check",
                 "duration_sec": 120,
             },
+            token=tok_alice,
         )
         assert st == 201 and tt_run_res["run"]["duration_sec"] == 120 and tt_run_res["run"]["ends_at"], f"tt run failed: {tt_run_res}"
         tt_run_id = tt_run_res["run"]["id"]
@@ -1134,10 +1270,11 @@ def run_check() -> int:
                 "profile_handle": "__radar_check_profile__",
                 "post": {"caption": "Best AI tools and automation workflow #ai #tools", "author_name": "Tester"},
             },
+            token=tok_alice,
         )
         assert st == 200 and assess_res["should_like"] is True and assess_res["score"] >= 1.5, f"assess failed: {assess_res}"
 
-        st, fb_run_res = _http_json(f"{base}/api/runs", "POST", {"platform": "facebook", "topic": "check", "duration_sec": 60})
+        st, fb_run_res = _http_json(f"{base}/api/runs", "POST", {"platform": "facebook", "topic": "check", "duration_sec": 60}, token=tok_alice)
         assert st == 201
         fb_run_id = fb_run_res["run"]["id"]
         created_runs.append(fb_run_id)
@@ -1153,15 +1290,15 @@ def run_check() -> int:
                 "video": {"duration": 18},
             }]
         })
-        st, ing1 = _http_json(f"{base}/api/ingest/batch", "POST", {"run_id": tt_run_id, "platform": "tiktok", "raw_payloads": [tt_raw]})
+        st, ing1 = _http_json(f"{base}/api/ingest/batch", "POST", {"run_id": tt_run_id, "platform": "tiktok", "raw_payloads": [tt_raw]}, token=tok_alice)
         assert st == 200 and ing1["parsed"] == 1 and ing1["captured_count"] == 1, f"tt ing1 failed: {ing1}"
 
         # Re-ingest same TikTok URL with higher views to verify GREATEST dedupe
         tt_raw_hi = tt_raw.replace('"playCount": 1000', '"playCount": 2500')
-        st, ing2 = _http_json(f"{base}/api/ingest/batch", "POST", {"run_id": tt_run_id, "platform": "tiktok", "raw_payloads": [tt_raw_hi]})
+        st, ing2 = _http_json(f"{base}/api/ingest/batch", "POST", {"run_id": tt_run_id, "platform": "tiktok", "raw_payloads": [tt_raw_hi]}, token=tok_alice)
         assert st == 200 and ing2["captured_count"] == 1, f"tt dedupe failed: {ing2}"
 
-        st, tt_posts = _http_json(f"{base}/api/posts?run_id={tt_run_id}")
+        st, tt_posts = _http_json(f"{base}/api/posts?run_id={tt_run_id}", token=tok_alice)
         assert st == 200 and len(tt_posts["posts"]) == 1, f"tt posts failed: {tt_posts}"
         p0 = tt_posts["posts"][0]
         assert p0["views"] == 2500 and p0["outlier_ratio"] == 1.0, f"unexpected post: {p0}"
@@ -1183,10 +1320,10 @@ def run_check() -> int:
                 }
             }
         })
-        st, fb_ing = _http_json(f"{base}/api/ingest/batch", "POST", {"run_id": fb_run_id, "platform": "facebook", "raw_payloads": [fb_raw]})
+        st, fb_ing = _http_json(f"{base}/api/ingest/batch", "POST", {"run_id": fb_run_id, "platform": "facebook", "raw_payloads": [fb_raw]}, token=tok_alice)
         assert st == 200 and fb_ing["parsed"] == 1 and fb_ing["captured_count"] == 1, f"fb ing failed: {fb_ing}"
 
-        st, fb_posts = _http_json(f"{base}/api/posts?run_id={fb_run_id}")
+        st, fb_posts = _http_json(f"{base}/api/posts?run_id={fb_run_id}", token=tok_alice)
         assert st == 200 and len(fb_posts["posts"]) == 1, f"fb posts failed: {fb_posts}"
         fp0 = fb_posts["posts"][0]
         created_urls.append(fp0["url"])
@@ -1202,6 +1339,7 @@ def run_check() -> int:
                 "url": p0["url"],
                 "frame_data_url": "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
             },
+            token=tok_alice,
         )
         assert st == 200 and frame_res["ok"] is True, f"frame upload failed: {frame_res}"
 
@@ -1217,10 +1355,24 @@ def run_check() -> int:
                 "followed": True,
                 "profile_handle": "__radar_check_profile__",
             },
+            token=tok_alice,
         )
         assert st == 200 and inter_res["liked_count"] == 1 and inter_res["followed_count"] == 1, f"interaction failed: {inter_res}"
 
-        st, stat_res = _http_json(f"{base}/api/runs/{tt_run_id}/status", "POST", {"status": "done"})
+        # Cross-tenant isolation: Bob must see 0 of Alice's rows and get 404 updating Alice's run
+        st, bob_profiles = _http_json(f"{base}/api/profiles", token=tok_bob)
+        assert st == 200 and bob_profiles["profiles"] == [], f"bob saw profiles: {bob_profiles}"
+        st, bob_runs = _http_json(f"{base}/api/runs", token=tok_bob)
+        assert st == 200 and bob_runs["runs"] == [], f"bob saw runs: {bob_runs}"
+        st, bob_posts = _http_json(f"{base}/api/posts?run_id={tt_run_id}", token=tok_bob)
+        assert st == 200 and bob_posts["posts"] == [], f"bob saw posts: {bob_posts}"
+        try:
+            _http_json(f"{base}/api/runs/{tt_run_id}/status", "POST", {"status": "stopped"}, token=tok_bob)
+            raise AssertionError("expected 404 when bob updates alice's run")
+        except HTTPError as exc:
+            assert exc.code == 404, f"expected 404, got {exc.code}"
+
+        st, stat_res = _http_json(f"{base}/api/runs/{tt_run_id}/status", "POST", {"status": "done"}, token=tok_alice)
         assert st == 200 and stat_res["run"]["status"] == "done", f"status update failed: {stat_res}"
 
         print(json.dumps({
@@ -1232,6 +1384,7 @@ def run_check() -> int:
             "liked_count": inter_res["liked_count"],
             "followed_count": inter_res["followed_count"],
             "facebook_parsed": fb_ing["parsed"],
+            "tenant_isolation": "ok",
             "db": "postgres",
         }))
         return 0
@@ -1239,12 +1392,12 @@ def run_check() -> int:
         with pool.connection() as conn:
             with conn.cursor() as cur:
                 for u in created_urls:
-                    cur.execute("DELETE FROM posts WHERE url = %s", (u,))
+                    cur.execute("DELETE FROM posts WHERE owner_uid = %s AND url = %s", (alice_uid, u))
                 for plat, handle in created_creators:
-                    cur.execute("DELETE FROM creators WHERE platform = %s AND handle = %s", (plat, handle))
-                cur.execute("DELETE FROM profiles WHERE platform = 'tiktok' AND handle = '__radar_check_profile__'")
+                    cur.execute("DELETE FROM creators WHERE owner_uid = %s AND platform = %s AND handle = %s", (alice_uid, plat, handle))
+                cur.execute("DELETE FROM profiles WHERE owner_uid = %s AND platform = 'tiktok' AND handle = '__radar_check_profile__'", (alice_uid,))
                 for rid in created_runs:
-                    cur.execute("DELETE FROM scan_runs WHERE id = %s", (rid,))
+                    cur.execute("DELETE FROM scan_runs WHERE owner_uid = %s AND id = %s", (alice_uid, rid))
             conn.commit()
         server.shutdown()
         server.server_close()
@@ -1280,6 +1433,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _load_dotenv(env_path)
     else:
         _load_dotenv(APP_DIR / ".env")
+    _load_dotenv(WEB_DIR / ".env.local")
     if args.check:
         return run_check()
     port = args.port if args.port is not None else int(os.environ.get("RADAR_PORT", "8787"))

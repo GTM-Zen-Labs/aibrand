@@ -7,6 +7,8 @@ const DASHBOARD_URL = "http://127.0.0.1:8787/";
 const DEFAULT_API_BASE = "http://127.0.0.1:8787";
 const EXTERNAL_COMMANDS = new Set([
   "PING",
+  "SET_AUTH",
+  "CLEAR_AUTH",
   "DETECT_CONTEXT",
   "SCAN_PROFILE_URL",
   "UPDATE_PROFILE_STYLE",
@@ -16,6 +18,41 @@ const EXTERNAL_COMMANDS = new Set([
   "FOCUS_TAB",
   "OPEN_DASHBOARD"
 ]);
+
+const AUTH_GATED_COMMANDS = new Set([
+  "DETECT_CONTEXT",
+  "SCAN_PROFILE_URL",
+  "UPDATE_PROFILE_STYLE",
+  "START_SCAN",
+  "RESUME_SCAN",
+  "FOCUS_TAB"
+]);
+
+let authState = null;
+let authLoadPromise = null;
+
+function ensureAuthLoaded() {
+  if (!authLoadPromise) {
+    authLoadPromise = new Promise((resolve) => {
+      if (!chrome.storage || !chrome.storage.local) {
+        resolve();
+        return;
+      }
+      chrome.storage.local.get("radar_auth", (res) => {
+        authState = res && res.radar_auth && res.radar_auth.uid ? res.radar_auth : null;
+        resolve();
+      });
+    });
+  }
+  return authLoadPromise;
+}
+
+function authHeaders(extra = {}) {
+  if (authState && authState.idToken) {
+    return { ...extra, Authorization: `Bearer ${authState.idToken}` };
+  }
+  return { ...extra };
+}
 
 const scanState = {
   active: false,
@@ -64,7 +101,14 @@ function snapshot() {
     followedCount: scanState.followedCount,
     status: scanState.status,
     lastError: scanState.lastError,
-    bufferedPayloads: scanState.buffer.length
+    bufferedPayloads: scanState.buffer.length,
+    auth: authState
+      ? {
+          uid: authState.uid,
+          email: authState.email || "",
+          displayName: authState.displayName || ""
+        }
+      : null
   };
 }
 
@@ -82,7 +126,7 @@ async function postRunStatus(status, lastError = "") {
   try {
     await fetch(`${scanState.apiBase}/api/runs/${encodeURIComponent(scanState.runId)}/status`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ status, last_error: lastError })
     });
   } catch (err) {
@@ -138,7 +182,7 @@ async function flushBuffer() {
   try {
     const res = await fetch(`${scanState.apiBase}/api/ingest/batch`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         run_id: scanState.runId,
         platform: scanState.platform,
@@ -210,7 +254,7 @@ async function syncProfileToServer(platform, profile, styleOverride = "", recomp
   try {
     const res = await fetch(`${scanState.apiBase}/api/profiles/sync`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         platform,
         handle: profile.handle,
@@ -360,8 +404,48 @@ async function openDashboard() {
 }
 
 async function handleCommand(msg) {
+  await ensureAuthLoaded();
+
   if (msg.type === "PING") {
     return { ok: true, state: snapshot() };
+  }
+
+  if (msg.type === "SET_AUTH") {
+    const incoming = msg.auth;
+    if (!incoming || !incoming.uid) {
+      return { ok: false, error: "Invalid auth payload.", state: snapshot() };
+    }
+    authState = {
+      uid: String(incoming.uid),
+      email: String(incoming.email || ""),
+      displayName: String(incoming.displayName || ""),
+      idToken: String(incoming.idToken || ""),
+      updatedAt: Date.now()
+    };
+    if (chrome.storage && chrome.storage.local) {
+      await new Promise((resolve) => chrome.storage.local.set({ radar_auth: authState }, resolve));
+    }
+    return { ok: true, state: snapshot() };
+  }
+
+  if (msg.type === "CLEAR_AUTH") {
+    if (scanState.active) {
+      await stopScrollingAndFinish("stopped", "Signed out");
+    }
+    authState = null;
+    if (chrome.storage && chrome.storage.local) {
+      await new Promise((resolve) => chrome.storage.local.remove("radar_auth", resolve));
+    }
+    return { ok: true, state: snapshot() };
+  }
+
+  if (AUTH_GATED_COMMANDS.has(msg.type) && (!authState || !authState.uid)) {
+    return {
+      ok: false,
+      authRequired: true,
+      error: "Login required. Sign in on the Radar Dashboard first.",
+      state: snapshot()
+    };
   }
 
   if (msg.type === "DETECT_CONTEXT") {
@@ -491,7 +575,7 @@ async function handleCommand(msg) {
       try {
         const res = await fetch(`${apiBase}/api/runs`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             platform,
             account_handle: profile.handle || "",
@@ -500,6 +584,9 @@ async function handleCommand(msg) {
             duration_sec: durationSec
           })
         });
+        if (res.status === 401 || res.status === 403) {
+          throw new Error("Session expired or access denied — sign in on the Radar Dashboard.");
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         runId = data && data.run && data.run.id;
@@ -623,7 +710,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const saveFrame = (dataUrl) => {
       fetch(`${scanState.apiBase}/api/frames`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           run_id: scanState.runId,
           platform: scanState.platform,
@@ -660,7 +747,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     fetch(`${scanState.apiBase}/api/assess`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         run_id: scanState.runId,
         platform: scanState.platform,
@@ -683,7 +770,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     fetch(`${scanState.apiBase}/api/interactions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         run_id: scanState.runId,
         platform: scanState.platform,

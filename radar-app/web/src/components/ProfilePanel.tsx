@@ -1,4 +1,5 @@
 import { profileKey } from "../lib/api";
+import { useLocale, type LocaleMessages } from "../locales";
 import type { PillState, Profile, ProfileProgressEvent } from "../types";
 
 interface ProfilePanelProps {
@@ -21,7 +22,10 @@ function pillClass(tone: PillState["tone"]): string {
   return tone === "neutral" ? "pill" : `pill ${tone}`;
 }
 
-function formatFollowingPreview(prof: Profile | undefined): string {
+function formatFollowingPreview(
+  prof: Profile | undefined,
+  t: LocaleMessages
+): string {
   if (!prof) return "";
   const list = Array.isArray(prof.following_json)
     ? prof.following_json
@@ -30,19 +34,20 @@ function formatFollowingPreview(prof: Profile | undefined): string {
       : [];
   const postsInfo =
     prof.recent_posts_count && prof.recent_posts_count > 0
-      ? ` · Posts analyzed: ${prof.recent_posts_count}`
+      ? ` · ${t.profile.postsAnalyzed}: ${prof.recent_posts_count}`
       : "";
   if (list.length) {
     const names = list
       .slice(0, 15)
       .map((f) => `@${typeof f === "string" ? f : f.handle}`)
       .join(", ");
-    const more = list.length > 15 ? ` +${list.length - 15} more` : "";
-    return `Following (${list.length}): ${names}${more}${postsInfo}`;
+    const more =
+      list.length > 15 ? ` +${list.length - 15} ${t.profile.moreSuffix}` : "";
+    return `${t.profile.followingPrefix} (${list.length}): ${names}${more}${postsInfo}`;
   }
   const base = prof.following_private
-    ? "Following: private / none visible"
-    : "Following: none captured yet.";
+    ? t.profile.followingPrivate
+    : t.profile.followingNone;
   return `${base}${postsInfo}`;
 }
 
@@ -61,7 +66,10 @@ export function ProfilePanel({
   onScanProfile,
   onSaveStyle
 }: ProfilePanelProps) {
-  const selectedProfile = profiles.find((p) => profileKey(p) === selectedProfileKey);
+  const { t } = useLocale();
+  const selectedProfile = profiles.find(
+    (p) => profileKey(p) === selectedProfileKey
+  );
   const clampedPct = progress
     ? Math.max(0, Math.min(100, Math.round(Number(progress.pct) || 0)))
     : 0;
@@ -70,12 +78,12 @@ export function ProfilePanel({
     <section className="card profile-card">
       <div className="profile-top">
         <label className="field-stack field-label profile-url-label">
-          Profile URL (scan following to determine base style)
+          {t.profile.urlLabel}
           <input
             type="url"
             value={profileUrl}
             onChange={(e) => onProfileUrlChange(e.target.value)}
-            placeholder="https://www.tiktok.com/@username or https://www.facebook.com/..."
+            placeholder={t.profile.urlPlaceholder}
           />
         </label>
         <button
@@ -84,16 +92,16 @@ export function ProfilePanel({
           disabled={scanning}
           onClick={onScanProfile}
         >
-          Scan Profile
+          {t.profile.scanBtn}
         </button>
         <label className="field-stack field-label">
-          Saved Profiles
+          {t.profile.savedProfiles}
           <select
             value={selectedProfileKey}
             onChange={(e) => onSelectProfile(e.target.value)}
             style={{ width: 200 }}
           >
-            <option value="">Select profile…</option>
+            <option value="">{t.profile.selectProfile}</option>
             {profiles.map((p) => {
               const k = profileKey(p);
               const plat = p.platform === "facebook" ? "FB" : "TT";
@@ -129,14 +137,12 @@ export function ProfilePanel({
 
       <div className="style-block">
         <label className="field-stack field-label">
-          Profile Style (saved for scoring — read-only in extension)
+          {t.profile.styleLabel}
           <textarea
             rows={5}
             value={profileStyle}
             onChange={(e) => onProfileStyleChange(e.target.value)}
-            placeholder={
-              "Core topics: ...\nAdjacent interests: ...\nTone / Vibe: ...\nLanguages: ...\nAvoid: ..."
-            }
+            placeholder={t.profile.stylePlaceholder}
           />
         </label>
         <div className="style-actions">
@@ -146,12 +152,14 @@ export function ProfilePanel({
             disabled={saving}
             onClick={onSaveStyle}
           >
-            Save Style
+            {t.profile.saveStyle}
           </button>
         </div>
       </div>
 
-      <div className="following-preview">{formatFollowingPreview(selectedProfile)}</div>
+      <div className="following-preview">
+        {formatFollowingPreview(selectedProfile, t)}
+      </div>
     </section>
   );
 }

@@ -1,4 +1,5 @@
 import { fmtTimer } from "../lib/api";
+import { useLocale } from "../locales";
 
 interface KpiStripProps {
   status: string;
@@ -17,28 +18,29 @@ export function KpiStrip({
   followedCount,
   topOutlier
 }: KpiStripProps) {
+  const { t } = useLocale();
   return (
     <section className="kpis">
       <div className="card kpi">
-        <div className="k">Run Status</div>
+        <div className="k">{t.kpi.runStatus}</div>
         <div className="v">{status}</div>
       </div>
       <div className="card kpi">
-        <div className="k">Time Left</div>
+        <div className="k">{t.kpi.timeLeft}</div>
         <div className="v">{fmtTimer(timeLeftSec)}</div>
       </div>
       <div className="card kpi">
-        <div className="k">Captured Posts</div>
+        <div className="k">{t.kpi.capturedPosts}</div>
         <div className="v">{capturedCount}</div>
       </div>
       <div className="card kpi">
-        <div className="k">Liked / Followed</div>
+        <div className="k">{t.kpi.likedFollowed}</div>
         <div className="v">
           {likedCount} / {followedCount}
         </div>
       </div>
       <div className="card kpi">
-        <div className="k">Top Outlier×</div>
+        <div className="k">{t.kpi.topOutlier}</div>
         <div className="v">{topOutlier}</div>
       </div>
     </section>

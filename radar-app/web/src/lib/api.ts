@@ -1,15 +1,36 @@
 import type { HealthResponse, Post, Profile, Run } from "../types";
+import { auth } from "./firebase";
 
 // In Vite dev (:5173), extension service workers still hit :8787 (host_permissions).
 export const EXTENSION_API_BASE: string =
   import.meta.env.VITE_API_BASE ||
   (import.meta.env.DEV ? "http://127.0.0.1:8787" : window.location.origin);
 
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function getAuthHeaders(): Promise<Record<string, string>> {
+  const token = await auth.currentUser?.getIdToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const authHeaders = await getAuthHeaders();
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      ...authHeaders,
+      ...(init?.headers as Record<string, string> | undefined)
+    }
+  });
   const data = (await res.json()) as T & { error?: string };
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(res.status, data.error || `Request failed (${res.status})`);
   }
   return data;
 }
@@ -21,6 +42,10 @@ export async function getHealth(): Promise<HealthResponse> {
     throw new Error(data.db || "error");
   }
   return data;
+}
+
+export async function getMe(): Promise<{ uid: string; email: string }> {
+  return fetchJson<{ uid: string; email: string }>("/api/me");
 }
 
 export async function getRuns(): Promise<Run[]> {

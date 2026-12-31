@@ -1,6 +1,14 @@
 export type Platform = "tiktok" | "facebook" | string;
 
+export type NavTab = "dashboard" | "profiles";
+
 export type ViewMode = "liked" | "frames" | "off_topic" | "followed";
+
+export interface ExtensionAuthUser {
+  uid: string;
+  email?: string;
+  displayName?: string;
+}
 
 export type PillTone = "neutral" | "ok" | "err";
 
@@ -86,11 +94,13 @@ export interface ExtensionState {
   followedCount?: number;
   lastError?: string | null;
   profile?: Profile | null;
+  auth?: ExtensionAuthUser | null;
 }
 
 export interface ExtensionResponse {
   ok?: boolean;
   error?: string;
+  authRequired?: boolean;
   state?: ExtensionState;
   profile?: Profile;
 }

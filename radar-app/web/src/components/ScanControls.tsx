@@ -1,3 +1,4 @@
+import { useLocale } from "../locales";
 import type { PillState } from "../types";
 
 interface ScanControlsProps {
@@ -27,19 +28,20 @@ export function ScanControls({
   onStart,
   onStop
 }: ScanControlsProps) {
+  const { t } = useLocale();
   return (
     <section className="card controls">
       <div className="field-stack">
-        <span className="field-label">Detected Tab &amp; Profile</span>
+        <span className="field-label">{t.scan.detectedLabel}</span>
         <div className="row-inline">
           <span className={pillClass(detected.tone)}>{detected.text}</span>
           <button type="button" className="btn-compact" onClick={onDetect}>
-            ↻ Detect
+            {t.scan.detectBtn}
           </button>
         </div>
       </div>
       <label>
-        Duration (min)
+        {t.scan.durationMin}
         <input
           type="number"
           min={0.5}
@@ -56,11 +58,11 @@ export function ScanControls({
           checked={autoEngage}
           onChange={(e) => onAutoEngageChange(e.target.checked)}
         />
-        Auto Like &amp; Follow
+        {t.scan.autoEngage}
       </label>
       <div className="actions">
         <button className="btn-primary" type="button" onClick={onStart}>
-          Start Scan
+          {t.scan.startScan}
         </button>
         <button
           className="btn-danger"
@@ -68,7 +70,7 @@ export function ScanControls({
           disabled={!isActive}
           onClick={onStop}
         >
-          Stop
+          {t.scan.stop}
         </button>
       </div>
     </section>

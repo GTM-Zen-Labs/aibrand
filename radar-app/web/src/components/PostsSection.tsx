@@ -1,4 +1,5 @@
 import { fmtNum } from "../lib/api";
+import { useLocale } from "../locales";
 import type { Post, Run, ViewMode } from "../types";
 
 interface PostsSectionProps {
@@ -11,7 +12,15 @@ interface PostsSectionProps {
   onRefresh: () => void;
 }
 
-function PostsTable({ posts, emptyMsg }: { posts: Post[]; emptyMsg: string }) {
+function PostsTable({
+  posts,
+  emptyMsg,
+  openLabel
+}: {
+  posts: Post[];
+  emptyMsg: string;
+  openLabel: string;
+}) {
   if (!posts.length) {
     return (
       <tr>
@@ -55,7 +64,7 @@ function PostsTable({ posts, emptyMsg }: { posts: Post[]; emptyMsg: string }) {
             <td className="num">{ratio}</td>
             <td>
               <a href={p.url} target="_blank" rel="noopener noreferrer">
-                Open
+                {openLabel}
               </a>
             </td>
           </tr>
@@ -74,44 +83,51 @@ export function PostsSection({
   onRunChange,
   onRefresh
 }: PostsSectionProps) {
+  const { t } = useLocale();
   const likedPosts = posts.filter((p) => Boolean(p.liked));
   const followedPosts = posts.filter((p) => Boolean(p.followed));
   const offTopicPosts = posts.filter(
     (p) => p.vibe_score != null && !p.liked && !p.followed
   );
-  const framePosts = posts.filter(
-    (p) => Boolean(p.frame_data_url && p.frame_data_url.startsWith("data:image/"))
+  const framePosts = posts.filter((p) =>
+    Boolean(p.frame_data_url && p.frame_data_url.startsWith("data:image/"))
   );
 
   const tabs: Array<{ mode: ViewMode; label: string }> = [
-    { mode: "liked", label: `Liked (${likedPosts.length})` },
-    { mode: "frames", label: `Frame Grid (${framePosts.length})` },
-    { mode: "off_topic", label: `Off-topic (${offTopicPosts.length})` },
-    { mode: "followed", label: `Followed (${followedPosts.length})` }
+    { mode: "liked", label: `${t.posts.tabLiked} (${likedPosts.length})` },
+    { mode: "frames", label: `${t.posts.tabFrames} (${framePosts.length})` },
+    {
+      mode: "off_topic",
+      label: `${t.posts.tabOffTopic} (${offTopicPosts.length})`
+    },
+    {
+      mode: "followed",
+      label: `${t.posts.tabFollowed} (${followedPosts.length})`
+    }
   ];
 
   const isGrid = viewMode === "frames";
   const tableData =
     viewMode === "liked"
-      ? { rows: likedPosts, empty: "No liked posts yet." }
+      ? { rows: likedPosts, empty: t.posts.emptyLiked }
       : viewMode === "off_topic"
-        ? { rows: offTopicPosts, empty: "No off-topic posts logged yet." }
-        : { rows: followedPosts, empty: "No followed creators yet." };
+        ? { rows: offTopicPosts, empty: t.posts.emptyOffTopic }
+        : { rows: followedPosts, empty: t.posts.emptyFollowed };
 
   return (
     <section className="card">
       <div className="table-head">
         <div className="table-head-controls">
-          <strong style={{ fontSize: 14 }}>Captured Posts</strong>
+          <strong style={{ fontSize: 14 }}>{t.posts.title}</strong>
           <div className="view-tabs">
-            {tabs.map((t) => (
+            {tabs.map((tab) => (
               <button
-                key={t.mode}
+                key={tab.mode}
                 type="button"
-                className={viewMode === t.mode ? "active" : ""}
-                onClick={() => onViewModeChange(t.mode)}
+                className={viewMode === tab.mode ? "active" : ""}
+                onClick={() => onViewModeChange(tab.mode)}
               >
-                {t.label}
+                {tab.label}
               </button>
             ))}
           </div>
@@ -120,10 +136,12 @@ export function PostsSection({
             onChange={(e) => onRunChange(e.target.value)}
             style={{ width: 190, maxWidth: 220 }}
           >
-            <option value="">All runs</option>
+            <option value="">{t.posts.allRuns}</option>
             {runs.map((r) => {
               const plat = r.platform === "facebook" ? "FB" : "TT";
-              const mins = r.duration_sec ? `${Math.round(r.duration_sec / 60)}m` : "";
+              const mins = r.duration_sec
+                ? `${Math.round(r.duration_sec / 60)}m`
+                : "";
               const prof = r.account_handle ? `@${r.account_handle}` : r.status;
               const label = `${plat} · ${prof} · ${mins} (${r.assessed_count ?? r.captured_count ?? 0})`;
               return (
@@ -134,7 +152,7 @@ export function PostsSection({
             })}
           </select>
           <button type="button" onClick={onRefresh}>
-            Refresh
+            {t.posts.refresh}
           </button>
         </div>
       </div>
@@ -144,29 +162,24 @@ export function PostsSection({
           <table>
             <thead>
               <tr>
-                <th>Platform</th>
-                <th>Author</th>
-                <th>Caption</th>
-                <th className="num">Score</th>
-                <th>Actions</th>
-                <th className="num">Views</th>
-                <th className="num">Likes</th>
-                <th className="num">Comments</th>
-                <th className="num">Shares</th>
-                <th className="num">Outlier×</th>
-                <th>Link</th>
+                <th>{t.posts.colPlatform}</th>
+                <th>{t.posts.colAuthor}</th>
+                <th>{t.posts.colCaption}</th>
+                <th className="num">{t.posts.colScore}</th>
+                <th>{t.posts.colActions}</th>
+                <th className="num">{t.posts.colViews}</th>
+                <th className="num">{t.posts.colLikes}</th>
+                <th className="num">{t.posts.colComments}</th>
+                <th className="num">{t.posts.colShares}</th>
+                <th className="num">{t.posts.colOutlier}</th>
+                <th>{t.posts.colLink}</th>
               </tr>
             </thead>
             <tbody>
               <PostsTable
-                posts={
-                  posts.length ? tableData.rows : []
-                }
-                emptyMsg={
-                  posts.length
-                    ? tableData.empty
-                    : "No posts in database yet. Start a scan to populate Postgres."
-                }
+                posts={posts.length ? tableData.rows : []}
+                emptyMsg={posts.length ? tableData.empty : t.posts.emptyDb}
+                openLabel={t.posts.open}
               />
             </tbody>
           </table>
@@ -205,7 +218,7 @@ export function PostsSection({
                       👁 {fmtNum(p.views)} · ♥ {fmtNum(p.likes)}
                     </span>
                     <a href={p.url} target="_blank" rel="noopener noreferrer">
-                      Open
+                      {t.posts.open}
                     </a>
                   </div>
                 </div>
@@ -213,7 +226,7 @@ export function PostsSection({
             })
           ) : (
             <div className="empty" style={{ gridColumn: "1 / -1" }}>
-              No 3s frames captured yet.
+              {t.posts.emptyFrames}
             </div>
           )}
         </div>

@@ -1,3 +1,5 @@
+import { useLocale } from "../locales";
+
 interface CheckpointBannerProps {
   message: string;
   onFocusTab: () => void;
@@ -9,17 +11,18 @@ export function CheckpointBanner({
   onFocusTab,
   onResume
 }: CheckpointBannerProps) {
+  const { t } = useLocale();
   return (
     <section className="banner">
       <div>
-        <strong>Action required:</strong> <span>{message}</span>
+        <strong>{t.checkpoint.actionRequired}</strong> <span>{message}</span>
       </div>
       <div className="row-inline">
         <button className="btn-warn" type="button" onClick={onFocusTab}>
-          Focus Tab
+          {t.checkpoint.focusTab}
         </button>
         <button className="btn-primary" type="button" onClick={onResume}>
-          Resume Scan
+          {t.checkpoint.resumeScan}
         </button>
       </div>
     </section>

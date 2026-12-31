@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AuthScreen } from "./components/AuthScreen";
 import { CheckpointBanner } from "./components/CheckpointBanner";
 import { Header } from "./components/Header";
 import { KpiStrip } from "./components/KpiStrip";
 import { PostsSection } from "./components/PostsSection";
 import { ProfilePanel } from "./components/ProfilePanel";
 import { ScanControls } from "./components/ScanControls";
+import { Sidebar } from "./components/Sidebar";
 import {
   EXTENSION_API_BASE,
   getHealth,
@@ -21,8 +23,11 @@ import {
   onBridgeReady,
   onProfileProgress
 } from "./lib/extensionBridge";
+import { auth, onIdTokenChanged, signOut, type User } from "./lib/firebase";
+import { useLocale } from "./locales";
 import type {
   ExtensionState,
+  NavTab,
   PillState,
   Post,
   Profile,
@@ -33,22 +38,21 @@ import type {
 
 const EXT_ID_STORAGE_KEY = "radar_ext_id";
 
+type ExtConnState = "disconnected" | "connected" | "reload";
+type DbConnState = "checking" | "ok" | "offline";
+
 export function App() {
+  const { t } = useLocale();
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
+
   const [extId, setExtId] = useState<string>(
     () => localStorage.getItem(EXT_ID_STORAGE_KEY) || ""
   );
-  const [extStatus, setExtStatus] = useState<PillState>({
-    text: "Not connected",
-    tone: "neutral"
-  });
-  const [dbStatus, setDbStatus] = useState<PillState>({
-    text: "DB: checking…",
-    tone: "neutral"
-  });
-  const [detected, setDetected] = useState<PillState>({
-    text: "Auto-detect pending",
-    tone: "neutral"
-  });
+  const [extConn, setExtConn] = useState<ExtConnState>("disconnected");
+  const [dbConn, setDbConn] = useState<DbConnState>("checking");
+  const [detected, setDetected] = useState<PillState | null>(null);
   const [durationMin, setDurationMin] = useState("5");
   const [autoEngage, setAutoEngage] = useState(true);
 
@@ -68,27 +72,62 @@ export function App() {
   const [selectedProfileKey, setSelectedProfileKey] = useState("");
   const [profileUrl, setProfileUrl] = useState("");
   const [profileStyle, setProfileStyle] = useState("");
-  const [profileScanStatus, setProfileScanStatus] = useState<PillState>({
-    text: "Idle",
-    tone: "neutral"
-  });
+  const [profileScanStatus, setProfileScanStatus] = useState<PillState | null>(
+    null
+  );
   const [profileProgress, setProfileProgress] =
     useState<ProfileProgressEvent | null>(null);
   const [scanningProfile, setScanningProfile] = useState(false);
   const [savingStyle, setSavingStyle] = useState(false);
 
+  const tRef = useRef(t);
+  const userRef = useRef<User | null>(user);
   const extIdRef = useRef(extId);
   const profileStyleRef = useRef(profileStyle);
   const selectedRunIdRef = useRef(selectedRunId);
   const activeRunIdRef = useRef(activeRunId);
 
+  tRef.current = t;
+  userRef.current = user;
   extIdRef.current = extId;
   profileStyleRef.current = profileStyle;
   selectedRunIdRef.current = selectedRunId;
   activeRunIdRef.current = activeRunId;
 
+  const syncAuthToExtension = useCallback(
+    async (currentUser: User | null, idOverride?: string) => {
+      const targetId = (
+        idOverride !== undefined ? idOverride : extIdRef.current
+      ).trim();
+      try {
+        if (currentUser) {
+          const idToken = await currentUser.getIdToken();
+          await extSend(
+            {
+              type: "SET_AUTH",
+              auth: {
+                uid: currentUser.uid,
+                email: currentUser.email || "",
+                displayName: currentUser.displayName || "",
+                idToken
+              }
+            },
+            10000,
+            targetId
+          );
+        } else {
+          await extSend({ type: "CLEAR_AUTH" }, 10000, targetId);
+        }
+      } catch {
+        // extension may not be connected yet
+      }
+    },
+    []
+  );
+
   const syncFromExtState = useCallback((st?: ExtensionState) => {
     if (!st) return;
+    const msg = tRef.current;
     if (st.runId) setActiveRunId(st.runId);
     if (st.status) setRunStatus(st.status);
     if (st.platform) {
@@ -97,8 +136,8 @@ export function App() {
       );
       const hasHandle = Boolean(st.profile?.handle);
       const suffix = hasHandle
-        ? ` · @${st.profile?.handle}${fCount > 0 ? ` (${fCount} following)` : ""}`
-        : " · open profile / log in";
+        ? ` · @${st.profile?.handle}${fCount > 0 ? ` (${fCount} ${msg.scan.followingSuffix})` : ""}`
+        : ` · ${msg.scan.openProfileHint}`;
       setDetected({
         text: `${st.platform.toUpperCase()}${suffix}`,
         tone: hasHandle ? "ok" : "neutral"
@@ -111,9 +150,7 @@ export function App() {
     setLikedCount(Number(st.likedCount || 0));
     setFollowedCount(Number(st.followedCount || 0));
     if (st.status === "paused_checkpoint") {
-      setCheckpointMsg(
-        st.lastError || "Checkpoint or login detected in your social tab."
-      );
+      setCheckpointMsg(st.lastError || msg.checkpoint.defaultMsg);
     } else {
       setCheckpointMsg(null);
     }
@@ -122,30 +159,27 @@ export function App() {
   const checkHealth = useCallback(async () => {
     try {
       await getHealth();
-      setDbStatus({ text: "DB: postgres OK", tone: "ok" });
+      setDbConn("ok");
     } catch {
-      setDbStatus({ text: "DB: offline", tone: "err" });
+      setDbConn("offline");
     }
   }, []);
 
-  const loadProfiles = useCallback(
-    async (selectKey?: string | null) => {
-      try {
-        const list = await getProfiles();
-        setProfiles(list);
-        if (selectKey !== undefined && selectKey !== null) {
-          const found = list.find((p) => profileKey(p) === selectKey);
-          if (found) {
-            setSelectedProfileKey(selectKey);
-            setProfileStyle(found.style_description || "");
-          }
+  const loadProfiles = useCallback(async (selectKey?: string | null) => {
+    try {
+      const list = await getProfiles();
+      setProfiles(list);
+      if (selectKey !== undefined && selectKey !== null) {
+        const found = list.find((p) => profileKey(p) === selectKey);
+        if (found) {
+          setSelectedProfileKey(selectKey);
+          setProfileStyle(found.style_description || "");
         }
-      } catch {
-        // ignore transient profile load error
       }
-    },
-    []
-  );
+    } catch {
+      // ignore transient profile load error
+    }
+  }, []);
 
   const loadPosts = useCallback(async (runIdOverride?: string) => {
     const targetRunId =
@@ -154,45 +188,42 @@ export function App() {
     setPosts(list);
   }, []);
 
-  const loadRuns = useCallback(
-    async (selectId?: string | null) => {
-      const list = await getRuns();
-      setRuns(list);
+  const loadRuns = useCallback(async (selectId?: string | null) => {
+    const list = await getRuns();
+    setRuns(list);
 
-      const prev = selectId !== undefined && selectId !== null ? selectId : selectedRunIdRef.current;
-      const validSel = prev && list.some((r) => r.id === prev) ? prev : "";
-      if (selectId !== undefined && selectId !== null) {
-        setSelectedRunId(validSel);
-      }
+    const prev =
+      selectId !== undefined && selectId !== null
+        ? selectId
+        : selectedRunIdRef.current;
+    const validSel = prev && list.some((r) => r.id === prev) ? prev : "";
+    if (selectId !== undefined && selectId !== null) {
+      setSelectedRunId(validSel);
+    }
 
-      const currentRun = list.find(
-        (r) => r.id === (validSel || activeRunIdRef.current)
-      );
-      if (currentRun) {
-        setRunStatus(currentRun.status);
-        setLikedCount(Number(currentRun.liked_count || 0));
-        setFollowedCount(Number(currentRun.followed_count || 0));
-        if (currentRun.status === "running" && currentRun.ends_at) {
-          const left = Math.max(
-            0,
-            Math.ceil((new Date(currentRun.ends_at).getTime() - Date.now()) / 1000)
-          );
-          setTimeLeftSec(left);
-        } else {
-          setTimeLeftSec(0);
-        }
-        if (currentRun.status === "paused_checkpoint") {
-          setCheckpointMsg(
-            currentRun.last_error ||
-              "Checkpoint detected. Focus the tab to complete verification."
-          );
-        } else {
-          setCheckpointMsg(null);
-        }
+    const currentRun = list.find(
+      (r) => r.id === (validSel || activeRunIdRef.current)
+    );
+    if (currentRun) {
+      setRunStatus(currentRun.status);
+      setLikedCount(Number(currentRun.liked_count || 0));
+      setFollowedCount(Number(currentRun.followed_count || 0));
+      if (currentRun.status === "running" && currentRun.ends_at) {
+        const left = Math.max(
+          0,
+          Math.ceil((new Date(currentRun.ends_at).getTime() - Date.now()) / 1000)
+        );
+        setTimeLeftSec(left);
+      } else {
+        setTimeLeftSec(0);
       }
-    },
-    []
-  );
+      if (currentRun.status === "paused_checkpoint") {
+        setCheckpointMsg(currentRun.last_error || tRef.current.checkpoint.defaultRunMsg);
+      } else {
+        setCheckpointMsg(null);
+      }
+    }
+  }, []);
 
   const pingExtension = useCallback(
     async (idOverride?: string): Promise<boolean> => {
@@ -203,22 +234,32 @@ export function App() {
       try {
         const res = await extSend({ type: "PING" }, 15000, id);
         if (res && res.ok) {
-          setExtStatus({ text: "Connected", tone: "ok" });
+          setExtConn("connected");
           ensureKeepalive(id);
           syncFromExtState(res.state);
+          await syncAuthToExtension(userRef.current, id);
           return true;
         }
         throw new Error(res.error || "Unexpected response");
       } catch (err) {
         console.debug("[radar] Extension error:", err);
-        setExtStatus({ text: "Not connected", tone: "err" });
+        setExtConn("disconnected");
         return false;
       }
     },
-    [syncFromExtState]
+    [syncAuthToExtension, syncFromExtState]
   );
 
   useEffect(() => {
+    return onIdTokenChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setAuthLoading(false);
+      void syncAuthToExtension(currentUser);
+    });
+  }, [syncAuthToExtension]);
+
+  useEffect(() => {
+    if (!user) return;
     void checkHealth();
     void loadProfiles();
     void loadRuns();
@@ -238,7 +279,7 @@ export function App() {
       setProfileProgress(ev);
     });
     const offInvalid = onBridgeInvalidated(() => {
-      setExtStatus({ text: "Reload page", tone: "err" });
+      setExtConn("reload");
     });
 
     return () => {
@@ -246,23 +287,28 @@ export function App() {
       offProgress();
       offInvalid();
     };
-  }, [checkHealth, loadPosts, loadProfiles, loadRuns, pingExtension]);
+  }, [user, checkHealth, loadPosts, loadProfiles, loadRuns, pingExtension]);
 
   useEffect(() => {
-    if (runStatus !== "running") return;
+    if (!user || runStatus !== "running") return;
     const id = window.setInterval(() => {
       void loadRuns();
       void loadPosts();
     }, 3000);
     return () => window.clearInterval(id);
-  }, [runStatus, loadPosts, loadRuns]);
+  }, [user, runStatus, loadPosts, loadRuns]);
+
+  const handleLogout = async () => {
+    await syncAuthToExtension(null);
+    await signOut(auth);
+  };
 
   const handleExtIdChange = (value: string) => {
     setExtId(value);
   };
 
   const handleDetect = async () => {
-    setDetected({ text: "Detecting…", tone: "neutral" });
+    setDetected({ text: t.scan.detecting, tone: "neutral" });
     try {
       const res = await extSend(
         { type: "DETECT_CONTEXT", apiBase: EXTENSION_API_BASE },
@@ -272,7 +318,7 @@ export function App() {
       syncFromExtState(res.state);
       if (!res.ok) {
         setDetected({
-          text: res.error || "Could not detect social tab",
+          text: res.error || t.scan.detectFailed,
           tone: "err"
         });
       }
@@ -281,7 +327,7 @@ export function App() {
       setDetected({
         text:
           msg.includes("invalidated") || msg.includes("timed out")
-            ? "Refresh page to reconnect"
+            ? t.scan.refreshReconnect
             : msg,
         tone: "err"
       });
@@ -358,12 +404,12 @@ export function App() {
   const handleScanProfile = async () => {
     const url = profileUrl.trim();
     if (!url) {
-      setProfileScanStatus({ text: "Enter profile URL", tone: "err" });
+      setProfileScanStatus({ text: t.profile.enterUrl, tone: "err" });
       return;
     }
     setScanningProfile(true);
-    setProfileScanStatus({ text: "Scanning…", tone: "neutral" });
-    setProfileProgress({ pct: 3, message: "Starting profile scan…" });
+    setProfileScanStatus({ text: t.profile.scanning, tone: "neutral" });
+    setProfileProgress({ pct: 3, message: t.profile.startingScan });
     try {
       const res = await extSend(
         {
@@ -383,12 +429,19 @@ export function App() {
       }
       setProfileProgress({
         pct: 100,
-        message: `Done — @${prof.handle} (${prof.following_count || 0} following, ${prof.recent_posts_count || 0} posts)`
+        message: `${t.profile.donePrefix} — @${prof.handle} (${prof.following_count || 0} ${t.profile.followingWord}, ${prof.recent_posts_count || 0} ${t.profile.postsWord})`
       });
-      setProfileScanStatus({ text: `Scanned @${prof.handle}`, tone: "ok" });
+      setProfileScanStatus({
+        text: `${t.profile.scannedPrefix} @${prof.handle}`,
+        tone: "ok"
+      });
     } catch (err) {
       const errMsg = String((err as Error)?.message || err);
-      setProfileProgress({ pct: 100, message: `Failed: ${errMsg}`, isError: true });
+      setProfileProgress({
+        pct: 100,
+        message: `${t.profile.failedPrefix}: ${errMsg}`,
+        isError: true
+      });
       setProfileScanStatus({ text: errMsg, tone: "err" });
     } finally {
       setScanningProfile(false);
@@ -399,7 +452,7 @@ export function App() {
     const prof = profiles.find((p) => profileKey(p) === selectedProfileKey);
     if (!prof) {
       setProfileScanStatus({
-        text: "Select or scan a profile first",
+        text: t.profile.selectFirst,
         tone: "err"
       });
       return;
@@ -423,7 +476,10 @@ export function App() {
       } catch {
         // extension may not be connected
       }
-      setProfileScanStatus({ text: `Saved @${prof.handle}`, tone: "ok" });
+      setProfileScanStatus({
+        text: `${t.profile.savedPrefix} @${prof.handle}`,
+        tone: "ok"
+      });
     } catch (err) {
       setProfileScanStatus({
         text: String((err as Error)?.message || err),
@@ -444,6 +500,42 @@ export function App() {
     void loadPosts();
   };
 
+  if (authLoading) {
+    return (
+      <div className="auth-screen">
+        <div className="auth-card">{t.auth.checkingSession}</div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthScreen />;
+  }
+
+  const extStatus: PillState =
+    extConn === "connected"
+      ? { text: t.header.extConnected, tone: "ok" }
+      : extConn === "reload"
+        ? { text: t.header.extReload, tone: "err" }
+        : { text: t.header.extNotConnected, tone: "neutral" };
+
+  const dbStatus: PillState =
+    dbConn === "ok"
+      ? { text: t.header.dbOk, tone: "ok" }
+      : dbConn === "offline"
+        ? { text: t.header.dbOffline, tone: "err" }
+        : { text: t.header.dbChecking, tone: "neutral" };
+
+  const detectedPill: PillState = detected ?? {
+    text: t.scan.autoDetectPending,
+    tone: "neutral"
+  };
+
+  const profileStatusPill: PillState = profileScanStatus ?? {
+    text: t.profile.idle,
+    tone: "neutral"
+  };
+
   const assessedCount = posts.filter((p) => p.vibe_score != null).length;
   const outlierRatios = posts
     .map((p) => Number(p.outlier_ratio))
@@ -453,66 +545,80 @@ export function App() {
     : "—";
 
   return (
-    <>
-      <Header
-        extId={extId}
-        extStatus={extStatus}
-        dbStatus={dbStatus}
-        onExtIdChange={handleExtIdChange}
-        onPing={() => void pingExtension()}
+    <div className="app-shell">
+      <Sidebar
+        activeTab={activeTab}
+        userEmail={user.email || user.displayName || user.uid}
+        onSelectTab={setActiveTab}
+        onLogout={() => void handleLogout()}
       />
-      <main>
-        <ScanControls
-          detected={detected}
-          durationMin={durationMin}
-          autoEngage={autoEngage}
-          isActive={runStatus === "running"}
-          onDetect={() => void handleDetect()}
-          onDurationChange={setDurationMin}
-          onAutoEngageChange={setAutoEngage}
-          onStart={() => void handleStart()}
-          onStop={() => void handleStop()}
+      <div className="content-col">
+        <Header
+          title={activeTab === "profiles" ? t.nav.profiles : t.nav.dashboard}
+          extId={extId}
+          extStatus={extStatus}
+          dbStatus={dbStatus}
+          onExtIdChange={handleExtIdChange}
+          onPing={() => void pingExtension()}
         />
-        <ProfilePanel
-          profileUrl={profileUrl}
-          profiles={profiles}
-          selectedProfileKey={selectedProfileKey}
-          profileStyle={profileStyle}
-          status={profileScanStatus}
-          progress={profileProgress}
-          scanning={scanningProfile}
-          saving={savingStyle}
-          onProfileUrlChange={setProfileUrl}
-          onSelectProfile={handleSelectProfile}
-          onProfileStyleChange={setProfileStyle}
-          onScanProfile={() => void handleScanProfile()}
-          onSaveStyle={() => void handleSaveStyle()}
-        />
-        {checkpointMsg && (
-          <CheckpointBanner
-            message={checkpointMsg}
-            onFocusTab={() => void handleFocusTab()}
-            onResume={() => void handleResume()}
-          />
-        )}
-        <KpiStrip
-          status={runStatus}
-          timeLeftSec={timeLeftSec}
-          capturedCount={assessedCount}
-          likedCount={likedCount}
-          followedCount={followedCount}
-          topOutlier={topOutlier}
-        />
-        <PostsSection
-          posts={posts}
-          runs={runs}
-          selectedRunId={selectedRunId}
-          viewMode={viewMode}
-          onViewModeChange={setViewMode}
-          onRunChange={handleRunChange}
-          onRefresh={handleRefresh}
-        />
-      </main>
-    </>
+        <main>
+          {activeTab === "dashboard" ? (
+            <>
+              <ScanControls
+                detected={detectedPill}
+                durationMin={durationMin}
+                autoEngage={autoEngage}
+                isActive={runStatus === "running"}
+                onDetect={() => void handleDetect()}
+                onDurationChange={setDurationMin}
+                onAutoEngageChange={setAutoEngage}
+                onStart={() => void handleStart()}
+                onStop={() => void handleStop()}
+              />
+              {checkpointMsg && (
+                <CheckpointBanner
+                  message={checkpointMsg}
+                  onFocusTab={() => void handleFocusTab()}
+                  onResume={() => void handleResume()}
+                />
+              )}
+              <KpiStrip
+                status={runStatus}
+                timeLeftSec={timeLeftSec}
+                capturedCount={assessedCount}
+                likedCount={likedCount}
+                followedCount={followedCount}
+                topOutlier={topOutlier}
+              />
+              <PostsSection
+                posts={posts}
+                runs={runs}
+                selectedRunId={selectedRunId}
+                viewMode={viewMode}
+                onViewModeChange={setViewMode}
+                onRunChange={handleRunChange}
+                onRefresh={handleRefresh}
+              />
+            </>
+          ) : (
+            <ProfilePanel
+              profileUrl={profileUrl}
+              profiles={profiles}
+              selectedProfileKey={selectedProfileKey}
+              profileStyle={profileStyle}
+              status={profileStatusPill}
+              progress={profileProgress}
+              scanning={scanningProfile}
+              saving={savingStyle}
+              onProfileUrlChange={setProfileUrl}
+              onSelectProfile={handleSelectProfile}
+              onProfileStyleChange={setProfileStyle}
+              onScanProfile={() => void handleScanProfile()}
+              onSaveStyle={() => void handleSaveStyle()}
+            />
+          )}
+        </main>
+      </div>
+    </div>
   );
 }

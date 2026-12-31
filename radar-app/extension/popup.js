@@ -19,11 +19,33 @@ function fmtTimer(sec) {
   return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
+let wasAuthed = false;
+
 function render(st, errOverride = "") {
+  const authed = Boolean(st && st.auth && st.auth.uid);
+  el("authGate").classList.toggle("hidden", authed);
+  el("authBar").classList.toggle("hidden", !authed);
+  el("scannerBody").classList.toggle("hidden", !authed);
+
+  if (authed) {
+    el("authEmail").textContent = st.auth.email || st.auth.displayName || st.auth.uid;
+  }
+
   const status = (st && st.status) || "idle";
   const pill = el("statusPill");
-  pill.textContent = status;
-  pill.className = `pill ${status}`;
+  pill.textContent = authed ? status : "locked";
+  pill.className = `pill ${authed ? status : "stopped"}`;
+
+  if (!authed) {
+    el("errText").textContent = errOverride || "";
+    wasAuthed = false;
+    return;
+  }
+
+  if (!wasAuthed) {
+    wasAuthed = true;
+    void detect();
+  }
 
   const active = Boolean(st && st.active);
   el("btnStart").disabled = active;
@@ -102,9 +124,18 @@ el("btnResume").addEventListener("click", async () => {
   render(res.state, res.ok ? "" : res.error);
 });
 
+el("btnSignIn").addEventListener("click", async () => {
+  await send({ type: "OPEN_DASHBOARD" });
+});
+
+el("btnSignOut").addEventListener("click", async () => {
+  const res = await send({ type: "CLEAR_AUTH" });
+  render(res.state, res.ok ? "" : res.error);
+});
+
 el("btnDashboard").addEventListener("click", async () => {
   await send({ type: "OPEN_DASHBOARD" });
 });
 
-detect();
+refresh();
 setInterval(refresh, 1000);
