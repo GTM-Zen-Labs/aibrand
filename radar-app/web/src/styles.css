@@ -459,10 +459,17 @@ a:hover {
 .app-shell {
   min-height: 100vh;
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: start;
 }
 
 .sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+  min-width: 180px;
+  max-width: 240px;
   background: var(--surface);
   border-right: 1px solid var(--border);
   padding: 18px 14px;
@@ -637,6 +644,11 @@ a:hover {
   }
 
   .sidebar {
+    position: static;
+    height: auto;
+    min-width: 0;
+    max-width: none;
+    overflow-y: visible;
     border-right: none;
     border-bottom: 1px solid var(--border);
     flex-direction: row;

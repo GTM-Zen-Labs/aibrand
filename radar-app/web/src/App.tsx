@@ -21,7 +21,8 @@ import {
   extSend,
   onBridgeInvalidated,
   onBridgeReady,
-  onProfileProgress
+  onProfileProgress,
+  probeBridge
 } from "./lib/extensionBridge";
 import { auth, onIdTokenChanged, signOut, type User } from "./lib/firebase";
 import { useLocale } from "./locales";
@@ -252,6 +253,7 @@ export function App() {
 
   useEffect(() => {
     return onIdTokenChanged(auth, (currentUser) => {
+      userRef.current = currentUser;
       setUser(currentUser);
       setAuthLoading(false);
       void syncAuthToExtension(currentUser);
@@ -264,6 +266,7 @@ export function App() {
     void loadProfiles();
     void loadRuns();
     void loadPosts();
+    probeBridge();
     if (extIdRef.current) {
       void pingExtension(extIdRef.current);
     }

@@ -1,6 +1,17 @@
 (() => {
   let port = null;
 
+  function announceReady() {
+    window.postMessage(
+      {
+        source: "radar_ext_bridge",
+        type: "READY",
+        extensionId: chrome.runtime.id
+      },
+      "*"
+    );
+  }
+
   function connectKeepalive() {
     try {
       port = chrome.runtime.connect({ name: "radar-keepalive" });
@@ -15,18 +26,14 @@
   }
 
   connectKeepalive();
-
-  window.postMessage(
-    {
-      source: "radar_ext_bridge",
-      type: "READY",
-      extensionId: chrome.runtime.id
-    },
-    "*"
-  );
+  announceReady();
 
   window.addEventListener("message", (event) => {
     if (event.source !== window || !event.data || event.data.source !== "radar_web_ui") return;
+    if (event.data.type === "PROBE") {
+      announceReady();
+      return;
+    }
     const { reqId, payload } = event.data;
     try {
       chrome.runtime.sendMessage(payload, (response) => {

@@ -105,6 +105,14 @@ window.addEventListener("message", (event: MessageEvent) => {
   }
 });
 
+export function probeBridge(): void {
+  if (bridgeReady) return;
+  window.postMessage({ source: "radar_web_ui", type: "PROBE" }, "*");
+}
+
+probeBridge();
+window.setTimeout(probeBridge, 400);
+
 export function onBridgeReady(cb: ReadyListener): () => void {
   readyListeners.add(cb);
   if (bridgeReady) cb(detectedExtId);
