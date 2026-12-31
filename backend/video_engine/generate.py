@@ -287,7 +287,7 @@ def generate_video(
         else:
             client = genai.Client(enterprise=True, project=project, location=location)
 
-    model = os.environ.get("AGENT_PLATFORM_MODEL", DEFAULT_MODEL)
+    model = os.environ.get("AGENT_PLATFORM_VIDEO_MODEL", DEFAULT_MODEL)
     kwargs = {
         "model": model,
         "input": inputs,

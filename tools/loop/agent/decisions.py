@@ -78,7 +78,7 @@ def system_one(
     if not resolved_key:
         raise ValueError("GEMINI_API_KEY is not configured.")
     resolved_model = model if model.startswith("models/") else f"models/{model}"
-    shared_input = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+    shared_input = state if isinstance(state, (str, list)) else json.dumps(state, ensure_ascii=False)
     id_to_key = {f"q_{i}": k for i, k in enumerate(questions.keys())}
     safe_questions = {qid: questions[k] for qid, k in id_to_key.items()}
     body = json.dumps({"model": resolved_model, "input": shared_input, "questions": safe_questions}).encode("utf-8")
