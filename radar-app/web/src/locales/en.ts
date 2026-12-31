@@ -123,7 +123,17 @@ export const en = {
     emptyLiked: "No liked posts yet.",
     emptyOffTopic: "No off-topic posts logged yet.",
     emptyFollowed: "No followed creators yet.",
-    emptyFrames: "No 3s frames captured yet."
+    emptyFrames: "No 3s frames captured yet.",
+    framesHint: "Drag frames between Liked and Off-topic to correct scoring",
+    framesMovedBadge: "Adjusted",
+    framesAdjustedCount: "adjusted",
+    improveStyleBtn: "Improve Style",
+    improvingStyleBtn: "Improving…",
+    resetAdjustments: "Reset",
+    improveStyleOk: "Style updated for",
+    improveStyleNoProfile: "Select a profile or run first",
+    emptyLikedFrames: "Drop frames here to mark as Liked",
+    emptyOffTopicFrames: "Drop frames here to mark as Off-topic"
   }
 };
 

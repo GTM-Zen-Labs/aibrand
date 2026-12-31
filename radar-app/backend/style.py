@@ -83,6 +83,134 @@ def normalize_locale(locale: str = "") -> str:
     return "vi" if code.startswith(("vi", "vn")) else "en"
 
 
+def _call_style_llm(prompt: str, *, log_label: str = "style synthesis") -> Optional[str]:
+    gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+    qwen_key = os.environ.get("QWEN_API_KEY") or ""
+    qwen_endpoint = (os.environ.get("QWEN_OPENAI_COMPATIBLE_ENDPOINT") or "").strip()
+    openai_key = os.environ.get("OPENAI_API_KEY") or ""
+
+    if not gemini_key and not (qwen_key and qwen_endpoint) and not openai_key:
+        return None
+
+    if gemini_key:
+        model = os.environ.get("AGENT_PLATFORM_LLM_MODEL", "gemini-3.5-flash-lite")
+        try:
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent?key={gemini_key}"
+            )
+            payload = {"contents": [{"parts": [{"text": prompt}]}]}
+            req = Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+            )
+            cleaned = str(text or "").strip()[:1000]
+            if cleaned:
+                return cleaned
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {getattr(exc, 'code', '')}".strip(": ")
+            print(f"[radar-app] Gemini {log_label} failed ({model}): {err_detail}", file=sys.stderr)
+
+    if (qwen_key and qwen_endpoint) or openai_key:
+        try:
+            endpoint = qwen_endpoint.rstrip("/") if (qwen_key and qwen_endpoint) else "https://api.openai.com/v1"
+            if not endpoint.endswith("/chat/completions"):
+                endpoint = f"{endpoint}/chat/completions"
+            api_key = qwen_key if (qwen_key and qwen_endpoint) else openai_key
+            model = (os.environ.get("QWEN_CHAT_MODEL") or "gpt-4o-mini") if (qwen_key and qwen_endpoint) else "gpt-4o-mini"
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+            }
+            req = Request(
+                endpoint,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
+            with urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+            cleaned = str(text or "").strip()[:1000]
+            if cleaned:
+                return cleaned
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {getattr(exc, 'code', '')}".strip(": ")
+            print(f"[radar-app] OpenAI/Qwen {log_label} failed: {err_detail}", file=sys.stderr)
+
+    return None
+
+
+def _format_adjustment_items(items: Sequence[Dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for it in items[:15]:
+        if not isinstance(it, dict):
+            continue
+        handle = str(it.get("author_handle") or "").strip().lstrip("@")
+        name = str(it.get("author_name") or "").strip()[:80]
+        author = f"@{handle}" if handle else (name or "unknown")
+        cap = str(it.get("caption") or "").replace("\n", " ").strip()[:200]
+        score = it.get("vibe_score")
+        score_txt = f" (score {float(score):.1f})" if score is not None else ""
+        lines.append(f"- {author}{score_txt}: {cap or '(no caption)'}")
+    return "\n".join(lines)
+
+
+def improve_style_llm(
+    current_style: str,
+    should_like: Sequence[Dict[str, Any]],
+    should_avoid: Sequence[Dict[str, Any]],
+    *,
+    locale: str = "en",
+) -> Optional[str]:
+    like_txt = _format_adjustment_items(should_like)
+    avoid_txt = _format_adjustment_items(should_avoid)
+    if not like_txt and not avoid_txt:
+        return None
+    lang = normalize_locale(locale)
+    cur = (current_style or "").strip() or ("(trống)" if lang == "vi" else "(empty)")
+    if lang == "vi":
+        prompt = (
+            "Cập nhật và cải thiện mô tả phong cách nội dung bên dưới dựa trên phản hồi chỉnh sửa của người dùng.\n"
+            "Giữ lại các chủ đề đúng hiện có, bổ sung/mở rộng theo các bài người dùng muốn THÍCH, và bổ sung vào mục Tránh các kiểu nội dung người dùng chuyển sang NGOÀI CHỦ ĐỀ.\n"
+            "Trả về bằng tiếng Việt dưới dạng văn bản thuần (plain text) với ĐÚNG 5 dòng có nhãn sau (không markdown, không gạch đầu dòng, không thêm chữ thừa):\n"
+            "Chủ đề chính: <các chủ đề chính tài khoản tạo hoặc tập trung, cách nhau bằng dấu phẩy>\n"
+            "Sở thích liên quan: <các chủ đề mở rộng suy ra từ phản hồi và creator phù hợp, cách nhau bằng dấu phẩy>\n"
+            "Giọng điệu / Vibe: <phong cách thể hiện và cảm xúc, cách nhau bằng dấu phẩy>\n"
+            "Ngôn ngữ: <tất cả ngôn ngữ phù hợp>\n"
+            "Tránh: <các nhóm nội dung lệch vibe cần bỏ qua, cách nhau bằng dấu phẩy>\n\n"
+            f"Phong cách hiện tại:\n{cur}\n\n"
+            f"Người dùng chuyển từ Ngoài chủ đề -> Đã thích:\n{like_txt or '(không có)'}\n\n"
+            f"Người dùng chuyển từ Đã thích -> Ngoài chủ đề:\n{avoid_txt or '(không có)'}"
+        )
+    else:
+        prompt = (
+            "Refine and improve the profile style description below based on the user's manual scoring corrections.\n"
+            "Preserve valid existing preferences, expand toward posts the user moved to LIKED, and add patterns from posts moved to OFF-TOPIC into Avoid.\n"
+            "Return in English as plain text with EXACTLY these 5 labeled lines (no markdown, no bullets, no extra text):\n"
+            "Core topics: <comma-separated main themes the account creates or focuses on>\n"
+            "Adjacent interests: <comma-separated broader themes inferred from liked feedback>\n"
+            "Tone / Vibe: <comma-separated delivery style and emotional register>\n"
+            "Languages: <all relevant languages>\n"
+            "Avoid: <comma-separated off-vibe categories to skip>\n\n"
+            f"Current style:\n{cur}\n\n"
+            f"User moved Off-topic -> Liked:\n{like_txt or '(none)'}\n\n"
+            f"User moved Liked -> Off-topic:\n{avoid_txt or '(none)'}"
+        )
+    return _call_style_llm(prompt, log_label="style improvement")
+
+
 def synthesize_style_llm(
     platform: str,
     handle: str,
@@ -92,14 +220,6 @@ def synthesize_style_llm(
     recent_posts: Sequence[Dict[str, Any]],
     locale: str = "en",
 ) -> Optional[str]:
-    gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
-    qwen_key = os.environ.get("QWEN_API_KEY") or ""
-    qwen_endpoint = (os.environ.get("QWEN_OPENAI_COMPATIBLE_ENDPOINT") or "").strip()
-    openai_key = os.environ.get("OPENAI_API_KEY") or ""
-
-    if not gemini_key and not (qwen_key and qwen_endpoint) and not openai_key:
-        return None
-
     context_lines = [
         f"Platform: {platform or 'tiktok'}",
         f"Handle: @{handle}" if handle else "",
@@ -144,64 +264,7 @@ def synthesize_style_llm(
             + "\n".join(line for line in context_lines if line)
         )
 
-    if gemini_key:
-        model = os.environ.get("AGENT_PLATFORM_LLM_MODEL", "gemini-3.5-flash-lite")
-        try:
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:generateContent?key={gemini_key}"
-            )
-            payload = {"contents": [{"parts": [{"text": prompt}]}]}
-            req = Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-            )
-            cleaned = str(text or "").strip()[:800]
-            if cleaned:
-                return cleaned
-        except Exception as exc:
-            err_detail = f"{type(exc).__name__}: {getattr(exc, 'code', '')}".strip(": ")
-            print(f"[radar-app] Gemini style synthesis failed ({model}): {err_detail}", file=sys.stderr)
-
-    if (qwen_key and qwen_endpoint) or openai_key:
-        try:
-            endpoint = qwen_endpoint.rstrip("/") if (qwen_key and qwen_endpoint) else "https://api.openai.com/v1"
-            if not endpoint.endswith("/chat/completions"):
-                endpoint = f"{endpoint}/chat/completions"
-            api_key = qwen_key if (qwen_key and qwen_endpoint) else openai_key
-            model = (os.environ.get("QWEN_CHAT_MODEL") or "gpt-4o-mini") if (qwen_key and qwen_endpoint) else "gpt-4o-mini"
-            payload = {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.3,
-            }
-            req = Request(
-                endpoint,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-                method="POST",
-            )
-            with urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-            cleaned = str(text or "").strip()[:800]
-            if cleaned:
-                return cleaned
-        except Exception as exc:
-            err_detail = f"{type(exc).__name__}: {getattr(exc, 'code', '')}".strip(": ")
-            print(f"[radar-app] OpenAI/Qwen style synthesis failed: {err_detail}", file=sys.stderr)
-
-    return None
+    return _call_style_llm(prompt, log_label="style synthesis")
 
 
 def derive_style_from_following(

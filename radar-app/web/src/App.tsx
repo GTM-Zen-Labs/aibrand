@@ -13,6 +13,7 @@ import {
   getPosts,
   getProfiles,
   getRuns,
+  improveProfileStyle,
   profileKey,
   syncProfileStyle
 } from "./lib/api";
@@ -492,6 +493,85 @@ export function App() {
     }
   };
 
+  const selectedRun = runs.find((r) => r.id === selectedRunId) || null;
+  const activeFrameProfile = (() => {
+    if (selectedRun?.platform && selectedRun.account_handle) {
+      const runHandle = selectedRun.account_handle;
+      const matched = profiles.find(
+        (p) =>
+          p.platform === selectedRun.platform &&
+          p.handle.toLowerCase() === runHandle.toLowerCase()
+      );
+      if (matched) return matched;
+      return {
+        platform: selectedRun.platform,
+        handle: runHandle,
+        style_description: selectedRun.profile_style || ""
+      };
+    }
+    return (
+      profiles.find((p) => profileKey(p) === selectedProfileKey) ||
+      profiles[0] ||
+      null
+    );
+  })();
+
+  const handleImproveStyle = async (
+    shouldLike: Post[],
+    shouldAvoid: Post[]
+  ) => {
+    if (!activeFrameProfile) {
+      throw new Error(t.posts.improveStyleNoProfile);
+    }
+    const res = await improveProfileStyle({
+      platform: activeFrameProfile.platform,
+      handle: activeFrameProfile.handle,
+      current_style: activeFrameProfile.style_description || "",
+      should_like: shouldLike.map((p) => ({
+        url: p.url,
+        author_handle: p.author_handle || "",
+        author_name: p.author_name || "",
+        caption: p.caption || "",
+        vibe_score: p.vibe_score ?? null
+      })),
+      should_avoid: shouldAvoid.map((p) => ({
+        url: p.url,
+        author_handle: p.author_handle || "",
+        author_name: p.author_name || "",
+        caption: p.caption || "",
+        vibe_score: p.vibe_score ?? null
+      })),
+      locale
+    });
+    const key = profileKey(res.profile);
+    await Promise.all([
+      loadProfiles(key || selectedProfileKey),
+      loadPosts(selectedRunId)
+    ]);
+    if (
+      !selectedProfileKey ||
+      selectedProfileKey === key ||
+      selectedProfileKey === profileKey(activeFrameProfile)
+    ) {
+      setProfileStyle(res.style_description);
+    }
+    try {
+      await extSend(
+        {
+          type: "UPDATE_PROFILE_STYLE",
+          apiBase: EXTENSION_API_BASE,
+          platform: res.profile.platform,
+          handle: res.profile.handle,
+          style_description: res.style_description
+        },
+        15000,
+        extIdRef.current
+      );
+    } catch {
+      // extension may not be connected
+    }
+  };
+
   const handleRunChange = (runId: string) => {
     setSelectedRunId(runId);
     void loadPosts(runId);
@@ -621,9 +701,11 @@ export function App() {
                 runs={runs}
                 selectedRunId={selectedRunId}
                 viewMode={viewMode}
+                targetProfile={activeFrameProfile}
                 onViewModeChange={setViewMode}
                 onRunChange={handleRunChange}
                 onRefresh={handleRefresh}
+                onImproveStyle={handleImproveStyle}
               />
             </>
           ) : (

@@ -78,6 +78,29 @@ export async function syncProfileStyle(
   });
 }
 
+export interface StyleFeedbackItem {
+  url?: string;
+  author_handle?: string;
+  author_name?: string;
+  caption?: string;
+  vibe_score?: number | null;
+}
+
+export async function improveProfileStyle(payload: {
+  platform: string;
+  handle: string;
+  current_style?: string;
+  should_like: StyleFeedbackItem[];
+  should_avoid: StyleFeedbackItem[];
+  locale: string;
+}): Promise<{ profile: Profile; style_description: string }> {
+  return fetchJson("/api/profiles/improve-style", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+}
+
 export function fmtNum(n?: number | null): string {
   const v = Number(n || 0);
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;

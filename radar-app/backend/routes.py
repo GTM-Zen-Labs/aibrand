@@ -23,6 +23,7 @@ from .ingest import ingest_batch
 from .style import (
     assess_post,
     derive_style_from_following,
+    improve_style_llm,
     normalize_following,
     normalize_recent_posts,
 )
@@ -365,6 +366,62 @@ def make_handler(
                 conn.commit()
             self._send_json(200, {"profile": row})
 
+        def _improve_profile_style(self, owner_uid: str, body: Dict[str, Any]) -> None:
+            platform = str(body.get("platform") or "").strip().lower()
+            handle = str(body.get("handle") or "").strip().lstrip("@")
+            if platform not in ("tiktok", "facebook") or not handle:
+                self._send_json(400, {"error": "platform (tiktok|facebook) and handle are required"})
+                return
+            should_like = [x for x in (body.get("should_like") or []) if isinstance(x, dict)]
+            should_avoid = [x for x in (body.get("should_avoid") or []) if isinstance(x, dict)]
+            if not should_like and not should_avoid:
+                self._send_json(400, {"error": "At least one adjustment in should_like or should_avoid is required"})
+                return
+            locale = str(body.get("locale") or "").strip()
+            current_style = str(body.get("current_style") or "").strip()
+            if not current_style:
+                with pool.connection() as conn:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        cur.execute(
+                            "SELECT style_description FROM profiles WHERE owner_uid = %s AND platform = %s AND handle = %s",
+                            (owner_uid, platform, handle),
+                        )
+                        existing = cur.fetchone()
+                        if existing:
+                            current_style = str(existing.get("style_description") or "").strip()
+            improved = improve_style_llm(current_style, should_like, should_avoid, locale=locale)
+            if not improved:
+                self._send_json(503, {"error": "LLM unavailable to improve style"})
+                return
+            like_urls = [str(x.get("url") or "").strip() for x in should_like if str(x.get("url") or "").strip()]
+            avoid_urls = [str(x.get("url") or "").strip() for x in should_avoid if str(x.get("url") or "").strip()]
+            with pool.connection() as conn:
+                with conn.cursor(row_factory=dict_row) as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO profiles (owner_uid, platform, handle, style_description, updated_at)
+                        VALUES (%s, %s, %s, %s, NOW())
+                        ON CONFLICT (owner_uid, platform, handle) DO UPDATE SET
+                            style_description = EXCLUDED.style_description,
+                            updated_at = NOW()
+                        RETURNING platform, handle, display_name, bio, following_json, style_description, updated_at
+                        """,
+                        (owner_uid, platform, handle, improved),
+                    )
+                    row = row_json(cur.fetchone())
+                    if like_urls:
+                        cur.execute(
+                            "UPDATE posts SET liked = TRUE WHERE owner_uid = %s AND url = ANY(%s)",
+                            (owner_uid, like_urls),
+                        )
+                    if avoid_urls:
+                        cur.execute(
+                            "UPDATE posts SET liked = FALSE, followed = FALSE WHERE owner_uid = %s AND url = ANY(%s)",
+                            (owner_uid, avoid_urls),
+                        )
+                conn.commit()
+            self._send_json(200, {"profile": row, "style_description": improved})
+
         def _assess(self, owner_uid: str, body: Dict[str, Any]) -> None:
             platform = str(body.get("platform") or "tiktok").strip().lower()
             profile_handle = str(body.get("profile_handle") or "").strip().lstrip("@")
@@ -575,6 +632,8 @@ def make_handler(
                 return self._create_run(owner_uid, body)
             if path == "/api/profiles/sync":
                 return self._sync_profile(owner_uid, body)
+            if path == "/api/profiles/improve-style":
+                return self._improve_profile_style(owner_uid, body)
             if path == "/api/assess":
                 return self._assess(owner_uid, body)
             if path == "/api/frames":

@@ -125,6 +125,16 @@ export const vi: LocaleMessages = {
     emptyLiked: "Chưa có bài viết đã thích.",
     emptyOffTopic: "Chưa có bài viết ngoài chủ đề.",
     emptyFollowed: "Chưa theo dõi tác giả nào.",
-    emptyFrames: "Chưa chụp khung hình 3s nào."
+    emptyFrames: "Chưa chụp khung hình 3s nào.",
+    framesHint: "Kéo khung hình giữa Đã thích và Ngoài chủ đề để chỉnh điểm",
+    framesMovedBadge: "Đã chỉnh",
+    framesAdjustedCount: "đã chỉnh",
+    improveStyleBtn: "Cải thiện phong cách",
+    improvingStyleBtn: "Đang cải thiện…",
+    resetAdjustments: "Hoàn tác",
+    improveStyleOk: "Đã cập nhật phong cách cho",
+    improveStyleNoProfile: "Hãy chọn hồ sơ hoặc lượt quét trước",
+    emptyLikedFrames: "Kéo khung hình vào đây để đánh dấu Đã thích",
+    emptyOffTopicFrames: "Kéo khung hình vào đây để đánh dấu Ngoài chủ đề"
   }
 };
