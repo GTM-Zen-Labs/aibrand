@@ -6,6 +6,7 @@ import argparse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -30,9 +31,16 @@ for _p in (str(REPO_ROOT), str(TOOLS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from loop.agent import decisions
 from loop.viral_analyzer.collect.facebook.cdp_reels import extract_reels_from_graphql
 from loop.viral_analyzer.collect.tiktok.cdp_feed import extract_videos_from_payload
-from loop.viral_analyzer.research.inflow.warmup import score_reels_vibe
+
+RADAR_VIBE_CRITERIA = [
+    "Off-vibe: unrelated promo/ad, spam, or matches the profile's Avoid list.",
+    "Weak or generic overlap only (vague quote or hashtag stuffing without real depth).",
+    "Clear match to any topic in Core topics or Adjacent interests with compatible tone.",
+    "Strong direct match: substantive, authentic content or peer creator squarely inside Core topics or Adjacent interests.",
+]
 
 DEFAULT_DSN = "postgresql://radar:radar@127.0.0.1:5433/radar"
 VALID_STATUSES = {"running", "paused_checkpoint", "done", "stopped"}
@@ -72,23 +80,206 @@ def _normalize_following(raw: Any) -> List[Dict[str, str]]:
     return out
 
 
-def _derive_style_from_following(bio: str, following: Sequence[Dict[str, str]]) -> str:
+def _normalize_recent_posts(raw: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        caption = str(item.get("caption") or item.get("desc") or "").strip().replace("\n", " ")[:240]
+        raw_tags = item.get("hashtags")
+        hashtags: List[str] = []
+        if isinstance(raw_tags, list):
+            for t in raw_tags:
+                clean = str(t or "").strip().lstrip("#").lower()
+                if clean and clean not in hashtags:
+                    hashtags.append(clean)
+        audio_title = str(item.get("audio_title") or "").strip()[:100]
+        if not caption and not hashtags:
+            continue
+        key = caption[:60].lower()
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        out.append({"caption": caption, "hashtags": hashtags[:12], "audio_title": audio_title})
+        if len(out) >= 20:
+            break
+    return out
+
+
+def _synthesize_style_llm(
+    platform: str,
+    handle: str,
+    display_name: str,
+    bio: str,
+    following: Sequence[Dict[str, str]],
+    recent_posts: Sequence[Dict[str, Any]],
+) -> Optional[str]:
+    gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+    qwen_key = os.environ.get("QWEN_API_KEY") or ""
+    qwen_endpoint = (os.environ.get("QWEN_OPENAI_COMPATIBLE_ENDPOINT") or "").strip()
+    openai_key = os.environ.get("OPENAI_API_KEY") or ""
+
+    if not gemini_key and not (qwen_key and qwen_endpoint) and not openai_key:
+        return None
+
+    context_lines = [
+        f"Platform: {platform or 'tiktok'}",
+        f"Handle: @{handle}" if handle else "",
+        f"Display name: {display_name}" if display_name else "",
+        f"Bio: {bio}" if bio else "",
+    ]
+    if recent_posts:
+        posts_txt = "; ".join(
+            f"{p.get('caption', '')}" + (f" [#{', #'.join(p['hashtags'][:5])}]" if p.get("hashtags") else "")
+            for p in recent_posts[:10]
+        )
+        context_lines.append(f"Recent posts: {posts_txt}")
+    if following:
+        follows_txt = ", ".join(
+            f"@{f['handle']}"
+            + (f" ({' - '.join(x for x in (f.get('name', ''), f.get('signature', '')) if x)[:70]})" if (f.get("name") or f.get("signature")) else "")
+            for f in following[:20]
+        )
+        context_lines.append(f"Following: {follows_txt}")
+
+    prompt = (
+        "Summarize this social media profile's content style and feed taste as plain text with "
+        "EXACTLY these 5 labeled lines (no markdown, no bullets, no extra text):\n"
+        "Core topics: <comma-separated main themes the account creates or focuses on>\n"
+        "Adjacent interests: <comma-separated broader themes inferred from followed creators>\n"
+        "Tone / Vibe: <comma-separated delivery style and emotional register>\n"
+        "Languages: <all languages seen in the account's posts AND followed creators>\n"
+        "Avoid: <comma-separated off-vibe categories to skip, e.g. brand ads, spam, unrelated drama>\n\n"
+        + "\n".join(line for line in context_lines if line)
+    )
+
+    if gemini_key:
+        model = os.environ.get("AGENT_PLATFORM_LLM_MODEL", "gemini-3.5-flash-lite")
+        try:
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent?key={gemini_key}"
+            )
+            payload = {"contents": [{"parts": [{"text": prompt}]}]}
+            req = Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+            )
+            cleaned = str(text or "").strip()[:800]
+            if cleaned:
+                return cleaned
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {getattr(exc, 'code', '')}".strip(": ")
+            print(f"[radar-app] Gemini style synthesis failed ({model}): {err_detail}", file=sys.stderr)
+
+    if (qwen_key and qwen_endpoint) or openai_key:
+        try:
+            endpoint = qwen_endpoint.rstrip("/") if (qwen_key and qwen_endpoint) else "https://api.openai.com/v1"
+            if not endpoint.endswith("/chat/completions"):
+                endpoint = f"{endpoint}/chat/completions"
+            api_key = qwen_key if (qwen_key and qwen_endpoint) else openai_key
+            model = (os.environ.get("QWEN_CHAT_MODEL") or "gpt-4o-mini") if (qwen_key and qwen_endpoint) else "gpt-4o-mini"
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+            }
+            req = Request(
+                endpoint,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
+            with urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+            cleaned = str(text or "").strip()[:800]
+            if cleaned:
+                return cleaned
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {getattr(exc, 'code', '')}".strip(": ")
+            print(f"[radar-app] OpenAI/Qwen style synthesis failed: {err_detail}", file=sys.stderr)
+
+    return None
+
+
+def _derive_style_from_following(
+    bio: str,
+    following: Sequence[Dict[str, str]],
+    recent_posts: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    platform: str = "",
+    handle: str = "",
+    display_name: str = "",
+    use_llm: bool = False,
+) -> str:
+    posts = list(recent_posts or [])
+    if use_llm:
+        llm_style = _synthesize_style_llm(platform, handle, display_name, bio, following, posts)
+        if llm_style:
+            return llm_style
+
+    tag_counts: Dict[str, int] = {}
+    kw_counts: Dict[str, int] = {}
+    for p in posts:
+        for t in p.get("hashtags") or []:
+            tag = str(t).strip().lstrip("#").lower()
+            if tag:
+                tag_counts[tag] = tag_counts.get(tag, 0) + 2
+        for tok in _WORD_RE.findall(str(p.get("caption") or "").lower()):
+            if tok not in _STOPWORDS and not tok.isdigit():
+                kw_counts[tok] = kw_counts.get(tok, 0) + 1
+    for tok in _WORD_RE.findall(bio.lower()):
+        if tok not in _STOPWORDS and not tok.isdigit():
+            kw_counts[tok] = kw_counts.get(tok, 0) + 2
+    for f in following[:25]:
+        for tok in _WORD_RE.findall(str(f.get("signature") or "").lower()):
+            if tok not in _STOPWORDS and not tok.isdigit():
+                kw_counts[tok] = kw_counts.get(tok, 0) + 1
+
+    top_tags = [f"#{k}" for k, _ in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]]
+    top_kws = [
+        k for k, v in sorted(kw_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if f"#{k}" not in top_tags and v >= 2
+    ][:6]
+
     parts: List[str] = []
+    themes = top_tags + top_kws
+    if themes:
+        parts.append("Themes: " + ", ".join(themes[:8]))
     if bio.strip():
         parts.append(f"Bio: {bio.strip()[:160]}")
+    if posts:
+        sample_caps = [str(p.get("caption") or "")[:90] for p in posts[:3] if p.get("caption")]
+        if sample_caps:
+            parts.append("Recent content: " + " | ".join(sample_caps))
     if following:
         creator_bits: List[str] = []
-        for f in following[:20]:
+        for f in following[:15]:
             label = f"@{f['handle']}"
             extra = " - ".join(x for x in (f.get("name") or "", f.get("signature") or "") if x)
             if extra:
-                label = f"{label} ({extra[:70]})"
+                label = f"{label} ({extra[:60]})"
             creator_bits.append(label)
-        parts.append("Follows creators: " + ", ".join(creator_bits))
-    return " | ".join(parts)[:600]
+        parts.append(f"Follows ({len(following)}): " + ", ".join(creator_bits))
+    return " | ".join(parts)[:700]
 
 
-def _assess_post(post: Dict[str, Any], style_description: str) -> Dict[str, Any]:
+def _assess_post(post: Dict[str, Any], style_description: str, frame_data_url: str = "") -> Dict[str, Any]:
     style = (style_description or "").strip()
     if not style:
         return {
@@ -101,10 +292,52 @@ def _assess_post(post: Dict[str, Any], style_description: str) -> Dict[str, Any]
     score: Optional[float] = None
     method = "keyword_fallback"
     try:
-        scored = score_reels_vibe([post], style, timeout=15.0)
-        if scored and float(scored[0].get("score", -1.0)) >= 0.0:
-            score = round(float(scored[0]["score"]), 2)
-            method = "vibe_ai"
+        item = {
+            "id": "0",
+            "caption": str(post.get("caption") or post.get("title") or "").replace("\n", " ").strip()[:600],
+            "creator": str(post.get("author_name") or post.get("author_handle") or "").strip()[:100],
+            "handle": str(post.get("author_handle") or "").strip()[:80],
+            "audio": str(post.get("audio_title") or "").strip()[:80],
+        }
+        img_match = re.match(r"^data:(image/[^;]+);base64,(.+)$", frame_data_url or "", re.DOTALL)
+        if img_match:
+            mime_type, b64_data = img_match.group(1), img_match.group(2).strip()
+            decision_input: Any = [
+                {"type": "text", "text": json.dumps({"target_style": style, "post": item}, ensure_ascii=False)},
+                {"type": "image", "data": b64_data, "mime_type": mime_type},
+            ]
+            instructions = (
+                "How well does this post match the target profile style? "
+                "Inspect BOTH the attached 3-second video frame (on-screen text, hook, visuals, creator aesthetic) "
+                "AND caption/creator metadata. Match ANY listed topic in Core topics or Adjacent interests across "
+                "any listed Language, and penalize items matching Avoid."
+            )
+            chosen_method = "vibe_vision"
+        else:
+            decision_input = {"target_style": style, "post": item}
+            instructions = (
+                "How well does this post match the target profile style? "
+                "Match ANY listed topic in Core topics or Adjacent interests across any listed Language, "
+                "and penalize items matching Avoid. Judge on actual caption/creator meaning, ignoring generic hashtag stuffing."
+            )
+            chosen_method = "vibe_ai"
+
+        questions = {
+            "0": {
+                "type": "score",
+                "instructions": instructions,
+                "criteria": RADAR_VIBE_CRITERIA,
+            }
+        }
+        answers = decisions.system_one(
+            decision_input,
+            questions,
+            timeout=15.0,
+        )
+        ans = answers.get("0")
+        if isinstance(ans, dict) and ans.get("score") is not None and float(ans["score"]) >= 0.0:
+            score = round(float(ans["score"]), 2)
+            method = chosen_method
     except Exception:
         score = None
 
@@ -149,8 +382,6 @@ def _load_dotenv(path: Path) -> None:
         if k:
             os.environ.setdefault(k, v)
 
-
-_load_dotenv(APP_DIR / ".env")
 
 
 def get_dsn() -> str:
@@ -393,14 +624,34 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
             path = parsed.path
             qs = parse_qs(parsed.query)
 
-            if path in ("/", "/index.html"):
-                html_path = web_dir / "index.html"
-                if not html_path.is_file():
+            if not path.startswith("/api/"):
+                dist_dir = (web_dir / "dist") if (web_dir / "dist" / "index.html").is_file() else web_dir
+                dist_root = dist_dir.resolve()
+                index_path = dist_root / "index.html"
+                if not index_path.is_file():
                     self._send_json(404, {"error": "web/index.html not found"})
                     return
-                body = html_path.read_bytes()
+                if path in ("/", "/index.html"):
+                    target = index_path
+                else:
+                    rel = path.lstrip("/")
+                    candidate = (dist_root / rel).resolve()
+                    if not candidate.is_relative_to(dist_root):
+                        self._send_json(404, {"error": f"not found: {path}"})
+                        return
+                    if candidate.is_file():
+                        target = candidate
+                    elif Path(rel).suffix == "":
+                        target = index_path
+                    else:
+                        self._send_json(404, {"error": f"not found: {path}"})
+                        return
+                ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype == "application/javascript":
+                    ctype = f"{ctype}; charset=utf-8"
+                body = target.read_bytes()
                 self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -425,6 +676,7 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                             SELECT id, platform, account_handle, topic, status,
                                    target_posts, duration_sec, ends_at, profile_style,
                                    captured_count, liked_count, followed_count,
+                                   (SELECT COUNT(*) FROM posts p WHERE p.last_run_id = scan_runs.id AND p.vibe_score IS NOT NULL) AS assessed_count,
                                    last_error, created_at, updated_at
                             FROM scan_runs
                             ORDER BY created_at DESC
@@ -573,7 +825,16 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                 style_desc = str(body.get("style_description") or "").strip()
                 recompute_style = bool(body.get("recompute_style"))
                 following = _normalize_following(body.get("following"))
-                derived_style = _derive_style_from_following(bio, following)
+                recent_posts = _normalize_recent_posts(body.get("recent_posts"))
+                derived_style = _derive_style_from_following(
+                    bio,
+                    following,
+                    recent_posts,
+                    platform=platform,
+                    handle=handle,
+                    display_name=display_name,
+                    use_llm=recompute_style,
+                )
                 with pool.connection() as conn:
                     with conn.cursor(row_factory=dict_row) as cur:
                         cur.execute(
@@ -633,7 +894,8 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                             prow = cur.fetchone()
                             if prow and prow[0]:
                                 style_desc = str(prow[0])
-                result = _assess_post(post, style_desc)
+                frame_data_url = str(body.get("frame_data_url") or "").strip()
+                result = _assess_post(post, style_desc, frame_data_url=frame_data_url)
                 self._send_json(200, {**result, "style_description": style_desc})
                 return
 
@@ -710,12 +972,18 @@ def make_handler(pool: ConnectionPool, web_dir: Path = WEB_DIR) -> type[BaseHTTP
                             (run_id, run_id, run_id, run_id),
                         )
                         cnt = cur.fetchone() or {"captured_count": 0, "liked_count": 0, "followed_count": 0}
+                        cur.execute(
+                            "SELECT COUNT(*) AS assessed_count FROM posts WHERE last_run_id = %s AND vibe_score IS NOT NULL",
+                            (run_id,),
+                        )
+                        arow = cur.fetchone() or {"assessed_count": 0}
                     conn.commit()
                 self._send_json(200, {
                     "ok": True,
                     "captured_count": int(cnt["captured_count"]),
                     "liked_count": int(cnt["liked_count"]),
                     "followed_count": int(cnt["followed_count"]),
+                    "assessed_count": int(arow["assessed_count"]),
                 })
                 return
 
@@ -1000,12 +1268,22 @@ def serve(host: str = "127.0.0.1", port: int = 8787) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="radar-app PostgreSQL API server")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("RADAR_PORT", "8787")))
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--env-file", default=None, help="Path to .env file (defaults to radar-app/.env if present)")
     parser.add_argument("--check", action="store_true", help="Run end-to-end API + Postgres self-check")
     args = parser.parse_args(argv)
+    if args.env_file:
+        env_path = Path(args.env_file).expanduser()
+        if not env_path.is_file():
+            print(f"error: env file not found: {env_path}", file=sys.stderr)
+            return 2
+        _load_dotenv(env_path)
+    else:
+        _load_dotenv(APP_DIR / ".env")
     if args.check:
         return run_check()
-    serve(host=args.host, port=args.port)
+    port = args.port if args.port is not None else int(os.environ.get("RADAR_PORT", "8787"))
+    serve(host=args.host, port=port)
     return 0
 
 

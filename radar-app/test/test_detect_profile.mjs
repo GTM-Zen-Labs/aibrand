@@ -23,7 +23,7 @@ function createHarness({
   const document = {
     cookie,
     scripts,
-    body: { innerText: "" },
+    body: { innerText: "", dispatchEvent: () => {} },
     getElementById: (id) => elementsById[id] || null,
     querySelector: (sel) => selectors[sel] || null,
     querySelectorAll: (sel) => selectorAll[sel] || []
@@ -31,15 +31,20 @@ function createHarness({
   const window = {
     innerHeight: 900,
     innerWidth: 1440,
+    scrollBy: () => {},
     addEventListener: (type, fn) => {
       winListeners[type] = winListeners[type] || [];
       winListeners[type].push(fn);
     }
   };
+  const sentMessages = [];
   const chrome = {
     runtime: {
       onMessage: { addListener: (fn) => { msgListener = fn; } },
-      sendMessage: async () => ({})
+      sendMessage: async (msg) => {
+        sentMessages.push(msg);
+        return {};
+      }
     }
   };
   const context = vm.createContext({
@@ -58,6 +63,7 @@ function createHarness({
   vm.runInContext(contentJs, context, { filename: "content.js" });
   assert.ok(msgListener, "onMessage listener registered");
   return {
+    sentMessages,
     sendMessage: (msg) =>
       new Promise((resolve) => {
         msgListener(msg, {}, (r) => resolve(r));
@@ -402,3 +408,195 @@ console.log("All 7 detectProfile assertions passed.");
 }
 
 console.log("All 11 detectProfile & detectFollowing assertions passed.");
+
+// 12. SCAN_PAGE_PROFILE clicks following-count, captures page_hook /api/user/list + recent_posts
+{
+  let hookEmitted = false;
+  const h = createHarness({
+    hostname: "www.tiktok.com",
+    pathname: "/@target",
+    elementsById: {
+      __UNIVERSAL_DATA_FOR_REHYDRATION__: {
+        textContent: JSON.stringify({
+          __DEFAULT_SCOPE__: {
+            "webapp.user-detail": {
+              userInfo: {
+                user: { uniqueId: "target", nickname: "Target", signature: "Target bio", secUid: "sec_target" },
+                stats: { followingCount: 55 }
+              }
+            }
+          }
+        })
+      }
+    },
+    selectors: {
+      '[data-e2e="following-count"]': {
+        innerText: "55",
+        click: () => {
+          if (hookEmitted) return;
+          hookEmitted = true;
+          h.emitPageHook({
+            platform: "tiktok",
+            url: "https://www.tiktok.com/api/user/list/?scene=21&secUid=sec_target&count=30",
+            body: JSON.stringify({
+              statusCode: 0,
+              total: 55,
+              userList: [
+                { user: { uniqueId: "f1", nickname: "F1", signature: "Zen & mindfulness" } },
+                { user: { uniqueId: "f2", nickname: "F2", signature: "Reflection daily" } }
+              ]
+            })
+          });
+        }
+      }
+    },
+    selectorAll: {
+      '[data-e2e="user-post-item"]': [
+        {
+          querySelector: (sel) =>
+            sel === '[data-e2e="user-post-item-desc"]'
+              ? { innerText: "Quán chiếu nội tâm mỗi ngày #noitam #thien" }
+              : null
+        }
+      ]
+    }
+  });
+  const res = await h.sendMessage({ type: "SCAN_PAGE_PROFILE" });
+  assert.equal(res.ok, true);
+  assert.equal(res.profile.handle, "target");
+  assert.equal(res.profile.following.length, 2);
+  assert.equal(res.profile.following_count, 55);
+  assert.equal(res.profile.recent_posts.length, 1);
+  assert.ok(res.profile.recent_posts[0].hashtags.includes("noitam"));
+  const progressEvents = h.sentMessages.filter((m) => m && m.type === "PROFILE_SCAN_PROGRESS");
+  assert.ok(progressEvents.length >= 4, `expected >= 4 progress events, got ${progressEvents.length}`);
+  for (let i = 0; i < progressEvents.length; i++) {
+    assert.ok(typeof progressEvents[i].message === "string" && progressEvents[i].message.length > 0);
+    if (i > 0) assert.ok(progressEvents[i].pct >= progressEvents[i - 1].pct, "progress pct must be non-decreasing");
+  }
+}
+
+// 13. SCAN_PAGE_PROFILE falls back to [role="dialog"] a[href^="/@"] when API is not intercepted
+{
+  let dialogOpen = false;
+  const h = createHarness({
+    hostname: "www.tiktok.com",
+    pathname: "/@target2",
+    elementsById: {
+      __UNIVERSAL_DATA_FOR_REHYDRATION__: {
+        textContent: JSON.stringify({
+          __DEFAULT_SCOPE__: {
+            "webapp.user-detail": {
+              userInfo: {
+                user: { uniqueId: "target2", nickname: "Target 2", signature: "Bio 2", secUid: "sec_t2" },
+                stats: { followingCount: 3 }
+              }
+            }
+          }
+        })
+      }
+    },
+    selectors: {
+      '[data-e2e="following-count"]': {
+        innerText: "3",
+        click: () => {
+          dialogOpen = true;
+        }
+      }
+    },
+    selectorAll: {}
+  });
+  // Inject dialog links dynamically via a separate harness with static dialog nodes
+  const h2 = createHarness({
+    hostname: "www.tiktok.com",
+    pathname: "/@target2",
+    elementsById: {
+      __UNIVERSAL_DATA_FOR_REHYDRATION__: {
+        textContent: JSON.stringify({
+          __DEFAULT_SCOPE__: {
+            "webapp.user-detail": {
+              userInfo: {
+                user: { uniqueId: "target2", nickname: "Target 2", signature: "Bio 2", secUid: "sec_t2" },
+                stats: { followingCount: 3 }
+              }
+            }
+          }
+        })
+      }
+    },
+    selectors: {
+      '[data-e2e="following-count"]': { innerText: "3", click: () => {} },
+      '[role="dialog"], [data-e2e="follow-info-popup"]': { innerText: "Following list", querySelectorAll: () => [] }
+    },
+    selectorAll: {
+      '[role="dialog"] a[href^="/@"], [data-e2e="follow-info-popup"] a[href^="/@"], [data-e2e="user-list-item"], [data-e2e="following-item"]': [
+        {
+          tagName: "A",
+          getAttribute: (n) => (n === "href" ? "/@dialog_creator" : ""),
+          closest: () => null,
+          parentElement: { querySelector: () => ({ innerText: "Dialog Creator" }) }
+        }
+      ]
+    }
+  });
+  const res = await h2.sendMessage({ type: "SCAN_PAGE_PROFILE" });
+  assert.equal(res.ok, true);
+  assert.equal(res.profile.following.length, 1);
+  assert.equal(res.profile.following[0].handle, "dialog_creator");
+  assert.equal(res.profile.following_count, 3);
+  void h;
+  void dialogOpen;
+}
+
+console.log("All 13 detectProfile, detectFollowing & scanPageProfile assertions passed.");
+
+// 14. START_SCROLL resolves canonical /video/<id> URL from buffered feed payload + xgwrapper id
+{
+  const card = {
+    id: "xgwrapper-0-7725006574028098836",
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+  const h = createHarness({
+    hostname: "www.tiktok.com",
+    pathname: "/foryou",
+    selectorAll: {
+      video: [
+        {
+          getBoundingClientRect: () => ({ width: 400, height: 700, top: 100, bottom: 800 }),
+          closest: () => card
+        }
+      ]
+    }
+  });
+  h.emitPageHook({
+    platform: "tiktok",
+    url: "https://www.tiktok.com/api/recommend/item_list/?count=10",
+    body: JSON.stringify({
+      itemList: [
+        {
+          id: "7725006574028098836",
+          desc: "Có trong đầu ắt sẽ có trong tay #manifest",
+          author: { uniqueId: "manifestkhongkho", nickname: "ma ni fest" },
+          music: { title: "original sound" }
+        }
+      ]
+    })
+  });
+  await h.sendMessage({ type: "START_SCROLL", autoEngage: true });
+  // Wait for 3s capture delay + assess + interaction
+  await new Promise((r) => setTimeout(r, 3300));
+  await h.sendMessage({ type: "STOP_SCROLL" });
+  const capIdx = h.sentMessages.findIndex((m) => m && m.type === "CAPTURE_FRAME");
+  const assessIdx = h.sentMessages.findIndex((m) => m && m.type === "ASSESS_CURRENT_POST");
+  assert.ok(capIdx !== -1, "expected CAPTURE_FRAME message");
+  assert.ok(assessIdx > capIdx, "expected CAPTURE_FRAME before ASSESS_CURRENT_POST");
+  const assess = h.sentMessages[assessIdx];
+  assert.equal(
+    assess.post.url,
+    "https://www.tiktok.com/@manifestkhongkho/video/7725006574028098836"
+  );
+  assert.equal(assess.post.author_handle, "manifestkhongkho");
+}
+
+console.log("All 14 detectProfile, detectFollowing, scanPageProfile & feed URL assertions passed.");

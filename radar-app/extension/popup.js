@@ -37,10 +37,11 @@ function render(st, errOverride = "") {
 
   const prof = (st && st.profile) || {};
   if (prof.handle) {
-    const fCount = Number(prof.following_count || (prof.following && prof.following.length) || 0);
-    el("detectedProfile").textContent = fCount > 0 ? ` · @${prof.handle} (${fCount} following)` : ` · @${prof.handle}`;
+    el("detectedProfile").textContent = ` · @${prof.handle}`;
+    el("detectedProfile").title = `@${prof.handle}`;
   } else {
     el("detectedProfile").textContent = " · (profile not detected)";
+    el("detectedProfile").title = "";
   }
 
   const styleText = (prof.style_description || "").trim();
@@ -48,7 +49,7 @@ function render(st, errOverride = "") {
     styleText || "No profile style saved yet. Scan & save on the dashboard.";
 
   el("timerText").textContent = active ? fmtTimer(st.remainingSec) : "00:00";
-  el("capturedText").textContent = String((st && st.capturedCount) || 0);
+  el("capturedText").textContent = String((st && st.assessedCount) || 0);
   el("likedText").textContent = String((st && st.likedCount) || 0);
   el("followedText").textContent = String((st && st.followedCount) || 0);
 

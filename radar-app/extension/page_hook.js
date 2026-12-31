@@ -25,13 +25,22 @@
     );
   }
 
+  const recentPayloads = [];
+
   function emit(url, body) {
     if (!body || typeof body !== "string" || body.length > MAX_BYTES) return;
-    window.postMessage(
-      { source: "radar_page_hook", platform, url, body },
-      "*"
-    );
+    const msg = { source: "radar_page_hook", platform, url, body };
+    recentPayloads.push(msg);
+    if (recentPayloads.length > 15) recentPayloads.shift();
+    window.postMessage(msg, "*");
   }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window || !event.data || event.data.source !== "radar_content_ready") return;
+    for (const p of recentPayloads) {
+      window.postMessage(p, "*");
+    }
+  });
 
   const origFetch = window.fetch;
   if (typeof origFetch === "function") {

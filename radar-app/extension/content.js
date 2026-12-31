@@ -32,6 +32,80 @@
   const followingMap = new Map();
   let followingOwner = "";
   let followingTotal = null;
+  const recentPagePosts = [];
+  const feedPostsById = new Map();
+  const feedPostsByAuthor = new Map();
+
+  function recordFeedPostsFromPayload(rawBody) {
+    if (!rawBody || typeof rawBody !== "string") return;
+    try {
+      const data = JSON.parse(rawBody);
+      const list = (data && (data.itemList || data.items)) || [];
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const id = String(item.id || item.aweme_id || "").trim();
+        const authorObj = item.author || {};
+        const author_handle = String(authorObj.uniqueId || authorObj.unique_id || "").trim().replace(/^@/, "");
+        const author_name = String(authorObj.nickname || authorObj.nickName || author_handle).trim();
+        if (!id || !author_handle) continue;
+        const caption = String(item.desc || "").trim().replace(/\s+/g, " ");
+        const audio_title = String((item.music && item.music.title) || "").trim();
+        const post = {
+          url: `https://www.tiktok.com/@${author_handle}/video/${id}`,
+          video_id: id,
+          caption,
+          author_handle,
+          author_name,
+          audio_title
+        };
+        feedPostsById.set(id, post);
+        if (feedPostsById.size > 300) {
+          const oldest = feedPostsById.keys().next().value;
+          feedPostsById.delete(oldest);
+        }
+        const aKey = author_handle.toLowerCase();
+        const bucket = feedPostsByAuthor.get(aKey) || [];
+        if (!bucket.some((p) => p.video_id === id)) {
+          bucket.push(post);
+          if (bucket.length > 20) bucket.shift();
+          feedPostsByAuthor.set(aKey, bucket);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function recordRecentPostsFromPayload(rawBody) {
+    if (!rawBody || typeof rawBody !== "string") return;
+    try {
+      const data = JSON.parse(rawBody);
+      const list = (data && (data.itemList || data.items)) || [];
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const author = String((item.author && item.author.uniqueId) || "").trim().replace(/^@/, "").toLowerCase();
+        const caption = String(item.desc || "").trim().replace(/\s+/g, " ").slice(0, 240);
+        if (!caption && !author) continue;
+        const hashtags = [];
+        if (Array.isArray(item.textExtra)) {
+          for (const te of item.textExtra) {
+            if (te && te.hashtagName) hashtags.push(String(te.hashtagName).replace(/^#/, "").toLowerCase());
+          }
+        }
+        const mTags = caption.match(/#[\p{L}\p{N}_]+/gu) || [];
+        for (const t of mTags) {
+          const clean = t.slice(1).toLowerCase();
+          if (clean && !hashtags.includes(clean)) hashtags.push(clean);
+        }
+        const audio_title = String((item.music && item.music.title) || "").trim().slice(0, 100);
+        const views = Number((item.stats && item.stats.playCount) || 0) || 0;
+        const sig = `${author}|${caption.slice(0, 60)}`;
+        if (recentPagePosts.some((p) => `${p.author}|${p.caption.slice(0, 60)}` === sig)) continue;
+        recentPagePosts.push({ author, caption, hashtags: hashtags.slice(0, 12), audio_title, views });
+        if (recentPagePosts.length > 40) recentPagePosts.shift();
+      }
+    } catch (_) {}
+  }
 
   function resetFollowingIfOwnerChanged(ownerKey) {
     const key = String(ownerKey || "").trim();
@@ -300,28 +374,109 @@
     return { platform: "", handle: "", display_name: "", bio: "" };
   }
 
-  function extractVisiblePost() {
-    if (platform === "tiktok") {
-      const capEl =
-        Array.from(document.querySelectorAll('[data-e2e="video-desc"], [data-e2e="browse-video-desc"]')).find(isVisible) ||
-        null;
-      const authorEl =
-        Array.from(document.querySelectorAll('[data-e2e="video-author-uniqueid"], [data-e2e="browse-username"]')).find(isVisible) ||
-        null;
-      const musicEl =
-        Array.from(document.querySelectorAll('[data-e2e="video-music"], [data-e2e="browse-music"]')).find(isVisible) ||
-        null;
-      const caption = capEl ? (capEl.innerText || "").trim() : "";
-      const author_handle = authorEl ? (authorEl.innerText || "").trim().replace(/^@/, "") : "";
-      const audio_title = musicEl ? (musicEl.innerText || "").trim() : "";
+  function findActiveVideoCard() {
+    const videos = Array.from(document.querySelectorAll("video")).filter(isVisible);
+    if (!videos.length) return document;
+    const midY = window.innerHeight / 2;
+    videos.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      const ca = ra.top + ra.height / 2;
+      const cb = rb.top + rb.height / 2;
+      return Math.abs(ca - midY) - Math.abs(cb - midY);
+    });
+    const activeVideo = videos[0];
+    if (typeof activeVideo.closest === "function") {
+      return (
+        activeVideo.closest(
+          'article, [data-e2e="recommend-list-item-container"], [class*="DivItemContainer"], [class*="ItemContainer"]'
+        ) || document
+      );
+    }
+    return document;
+  }
 
-      let url = location.href;
-      const videoLink = Array.from(document.querySelectorAll('a[href*="/video/"]')).find(isVisible);
-      if (videoLink && videoLink.href) {
-        url = videoLink.href.split("?")[0];
+  function extractVisiblePost(root = null) {
+    if (platform === "tiktok") {
+      const scope = root || findActiveVideoCard() || document;
+      let videoId = "";
+
+      const videoLink = scope.querySelector('a[href*="/video/"]');
+      if (videoLink) {
+        const href = (videoLink.href || (videoLink.getAttribute && videoLink.getAttribute("href")) || "");
+        const m = href.match(/\/video\/(\d{15,22})/);
+        if (m) videoId = m[1];
       }
+      if (!videoId) {
+        const idNodes = Array.from(scope.querySelectorAll("[id]"));
+        if (scope.id) idNodes.unshift(scope);
+        for (const node of idNodes) {
+          const nid = String(node.id || "");
+          const m = nid.match(/(?:^|[-_])(\d{18,20})(?:$|[-_])/);
+          if (m) {
+            videoId = m[1];
+            break;
+          }
+        }
+      }
+
+      if (videoId && feedPostsById.has(videoId)) {
+        return feedPostsById.get(videoId);
+      }
+
+      const capEl =
+        Array.from(
+          scope.querySelectorAll('[data-e2e="video-desc"], [data-e2e="new-desc-span"], [data-e2e="browse-video-desc"]')
+        ).find(isVisible) ||
+        scope.querySelector('[data-e2e="video-desc"], [data-e2e="new-desc-span"], [data-e2e="browse-video-desc"]');
+      const authorEl =
+        Array.from(
+          scope.querySelectorAll('[data-e2e="video-author-uniqueid"], [data-e2e="browse-username"], a[href^="/@"]')
+        ).find(isVisible) ||
+        scope.querySelector('[data-e2e="video-author-uniqueid"], [data-e2e="browse-username"], a[href^="/@"]');
+      const musicEl =
+        Array.from(scope.querySelectorAll('[data-e2e="video-music"], [data-e2e="browse-music"]')).find(isVisible) ||
+        scope.querySelector('[data-e2e="video-music"], [data-e2e="browse-music"]');
+
+      let caption = capEl ? (capEl.innerText || "").trim() : "";
+      let author_handle = "";
+      if (authorEl) {
+        const rawAuthor = (authorEl.innerText || "").trim().replace(/^@/, "");
+        if (rawAuthor) author_handle = rawAuthor;
+        else if (authorEl.getAttribute) {
+          const hm = (authorEl.getAttribute("href") || "").match(/\/@([^/?#]+)/);
+          if (hm) author_handle = hm[1];
+        }
+      }
+      let audio_title = musicEl ? (musicEl.innerText || "").trim() : "";
+      let url = videoId && author_handle
+        ? `https://www.tiktok.com/@${author_handle}/video/${videoId}`
+        : location.href;
+
+      if (author_handle) {
+        const bucket = feedPostsByAuthor.get(author_handle.toLowerCase()) || [];
+        if (bucket.length) {
+          const capPrefix = caption.slice(0, 25).toLowerCase();
+          const match =
+            (capPrefix && bucket.find((p) => p.caption.slice(0, 25).toLowerCase() === capPrefix)) ||
+            bucket.find((p) => !assessedKeys.has(`id:${p.video_id}`) && !assessedKeys.has(p.url)) ||
+            bucket[0];
+          if (match) {
+            return {
+              url: match.url,
+              video_id: match.video_id,
+              caption: caption || match.caption,
+              author_handle: match.author_handle,
+              author_name: match.author_name,
+              audio_title: audio_title || match.audio_title
+            };
+          }
+        }
+      }
+
       return {
         url,
+        video_id: videoId,
         caption,
         author_handle,
         author_name: author_handle,
@@ -354,41 +509,47 @@
     return { url: location.href, caption: "", author_handle: "", author_name: "", audio_title: "" };
   }
 
-  function findLikeButton() {
-    const all = Array.from(document.querySelectorAll('[role="button"], button')).filter(isVisible);
+  function findLikeButton(root = document) {
     const unlikePrefixes = ["remove like", "unlike", "bỏ thích"];
     const likePrefixes = ["like", "thích"];
+    const scopes = root && root !== document ? [root, document] : [document];
 
-    for (const el of all) {
-      const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
-      const pressed = String(el.getAttribute("aria-pressed") || "").toLowerCase();
-      const e2e = (el.getAttribute("data-e2e") || "").trim();
-      const hasLikeIcon =
-        e2e === "like-icon" ||
-        e2e === "browse-like-icon" ||
-        Boolean(el.querySelector('[data-e2e="like-icon"], [data-e2e="browse-like-icon"]'));
+    for (const scope of scopes) {
+      const all = Array.from(scope.querySelectorAll('[role="button"], button')).filter(isVisible);
+      for (const el of all) {
+        const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+        const pressed = String(el.getAttribute("aria-pressed") || "").toLowerCase();
+        const e2e = (el.getAttribute("data-e2e") || "").trim();
+        const hasLikeIcon =
+          e2e === "like-icon" ||
+          e2e === "browse-like-icon" ||
+          Boolean(el.querySelector('[data-e2e="like-icon"], [data-e2e="browse-like-icon"]'));
 
-      if (pressed === "true" || unlikePrefixes.some((p) => aria.startsWith(p))) continue;
-      if (hasLikeIcon || likePrefixes.some((p) => aria.startsWith(p))) {
-        return el;
+        if (pressed === "true" || unlikePrefixes.some((p) => aria.startsWith(p))) continue;
+        if (hasLikeIcon || likePrefixes.some((p) => aria.startsWith(p))) {
+          return el;
+        }
       }
     }
     return null;
   }
 
-  function findFollowButton() {
-    const all = Array.from(document.querySelectorAll('[role="button"], button')).filter(isVisible);
+  function findFollowButton(root = document) {
     const followLabels = new Set(["follow", "theo dõi"]);
+    const scopes = root && root !== document ? [root, document] : [document];
 
-    for (const el of all) {
-      const e2e = (el.getAttribute("data-e2e") || "").trim();
-      const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
-      const text = (el.innerText || "").trim().toLowerCase();
-      if (e2e === "follow-button" && (followLabels.has(text) || followLabels.has(aria) || text === "")) {
-        return el;
-      }
-      if (followLabels.has(aria) || followLabels.has(text)) {
-        return el;
+    for (const scope of scopes) {
+      const all = Array.from(scope.querySelectorAll('[role="button"], button')).filter(isVisible);
+      for (const el of all) {
+        const e2e = (el.getAttribute("data-e2e") || "").trim();
+        const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+        const text = (el.innerText || "").trim().toLowerCase();
+        if (e2e === "follow-button" && (followLabels.has(text) || followLabels.has(aria) || text === "")) {
+          return el;
+        }
+        if (followLabels.has(aria) || followLabels.has(text)) {
+          return el;
+        }
       }
     }
     return null;
@@ -454,21 +615,52 @@
     }
   }
 
+  function captureVideoFrame(card) {
+    try {
+      const scope = card && typeof card.querySelector === "function" ? card : document;
+      const video =
+        (scope && scope.querySelector("video")) ||
+        Array.from(document.querySelectorAll("video")).find(isVisible);
+      if (!video || !video.videoWidth || !video.videoHeight) return "";
+      const maxW = 480;
+      const scale = video.videoWidth > maxW ? maxW / video.videoWidth : 1;
+      const w = Math.max(1, Math.round(video.videoWidth * scale));
+      const h = Math.max(1, Math.round(video.videoHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return "";
+      ctx.drawImage(video, 0, 0, w, h);
+      return canvas.toDataURL("image/jpeg", 0.72);
+    } catch (_) {
+      return "";
+    }
+  }
+
   async function maybeAssessAndEngage() {
-    const post = extractVisiblePost();
-    const key = `${post.url}|${post.author_handle}|${post.caption.slice(0, 40)}`;
+    const card = findActiveVideoCard() || document;
+    const post = extractVisiblePost(card);
+    const key = post.video_id
+      ? `id:${post.video_id}`
+      : `${post.url}|${post.author_handle}|${post.caption.slice(0, 40)}`;
     if (!post.url || (!post.caption && !post.author_handle) || assessedKeys.has(key)) return;
     assessedKeys.add(key);
 
-    // Wait briefly so video renders, then capture a 3s frame via background captureVisibleTab
+    // Wait 3s so video renders, then capture a 3s frame (<canvas> first, captureVisibleTab fallback)
     await sleep(3000);
     if (!scrolling) return;
-    chrome.runtime
-      .sendMessage({
+    let frameDataUrl = captureVideoFrame(card);
+    try {
+      const capRes = await chrome.runtime.sendMessage({
         type: "CAPTURE_FRAME",
-        url: post.url
-      })
-      .catch(() => {});
+        url: post.url,
+        frame_data_url: frameDataUrl
+      });
+      if (capRes && typeof capRes.frame_data_url === "string" && capRes.frame_data_url.startsWith("data:image/")) {
+        frameDataUrl = capRes.frame_data_url;
+      }
+    } catch (_) {}
 
     if (!autoEngage) return;
 
@@ -476,7 +668,8 @@
     try {
       verdict = await chrome.runtime.sendMessage({
         type: "ASSESS_CURRENT_POST",
-        post
+        post,
+        frame_data_url: frameDataUrl
       });
     } catch (_) {
       return;
@@ -487,7 +680,7 @@
     let followed = false;
 
     if (verdict.should_like) {
-      const likeBtn = findLikeButton();
+      const likeBtn = findLikeButton(card);
       if (likeBtn) {
         await sleep(500 + Math.floor(Math.random() * 600));
         if (!scrolling) return;
@@ -497,7 +690,7 @@
     }
 
     if (verdict.should_follow) {
-      const followBtn = findFollowButton();
+      const followBtn = findFollowButton(card);
       if (followBtn) {
         await sleep(500 + Math.floor(Math.random() * 600));
         if (!scrolling) return;
@@ -507,15 +700,15 @@
     }
 
     if (liked || followed || typeof verdict.score === "number") {
-      chrome.runtime
-        .sendMessage({
+      try {
+        await chrome.runtime.sendMessage({
           type: "RECORD_INTERACTION",
           url: post.url,
           vibe_score: typeof verdict.score === "number" ? verdict.score : null,
           liked,
           followed
-        })
-        .catch(() => {});
+        });
+      } catch (_) {}
     }
   }
 
@@ -608,6 +801,23 @@
         ingestFollowingPayload(event.data.body, prof.handle);
       }
     }
+    if (
+      event.data.platform === "tiktok" &&
+      typeof event.data.url === "string" &&
+      (event.data.url.includes("/api/recommend/item_list") ||
+        event.data.url.includes("/api/post/item_list") ||
+        event.data.url.includes("/api/creator/item_list") ||
+        event.data.url.includes("/api/search/"))
+    ) {
+      recordFeedPostsFromPayload(event.data.body);
+    }
+    if (
+      event.data.platform === "tiktok" &&
+      typeof event.data.url === "string" &&
+      event.data.url.includes("/api/post/item_list")
+    ) {
+      recordRecentPostsFromPayload(event.data.body);
+    }
     chrome.runtime
       .sendMessage({
         type: "RAW_PAYLOAD",
@@ -619,11 +829,29 @@
   });
 
   async function scanPageProfile() {
+    const reportProgress = (pct, message) => {
+      chrome.runtime.sendMessage({ type: "PROFILE_SCAN_PROGRESS", pct, message }).catch(() => {});
+    };
+
     if (platform === "tiktok") {
+      reportProgress(25, "Waiting for TikTok profile to render…");
+      // Wait briefly for SPA hydration of profile elements
+      for (let i = 0; i < 16; i++) {
+        if (
+          document.querySelector(
+            '[data-e2e="following-count"], [data-e2e="user-post-item"], [data-e2e="user-bio"]'
+          )
+        ) {
+          break;
+        }
+        await sleep(250);
+      }
+
       let handle = "";
       let display_name = "";
       let bio = "";
       let secUid = "";
+      let followingCount = null;
 
       const pathMatch = (location.pathname || "").match(/^\/@([^/?#]+)/);
       if (pathMatch) handle = pathMatch[1];
@@ -633,11 +861,10 @@
         try {
           const data = JSON.parse(rehyd.textContent);
           const scope = (data && data.__DEFAULT_SCOPE__) || {};
-          const detailUser =
-            (scope["webapp.user-detail"] &&
-              scope["webapp.user-detail"].userInfo &&
-              scope["webapp.user-detail"].userInfo.user) ||
-            null;
+          const userInfo =
+            (scope["webapp.user-detail"] && scope["webapp.user-detail"].userInfo) || null;
+          const detailUser = (userInfo && userInfo.user) || null;
+          const detailStats = (userInfo && (userInfo.stats || userInfo.statsV2)) || null;
           if (detailUser) {
             if (!handle && detailUser.uniqueId) handle = String(detailUser.uniqueId);
             if (detailUser.nickname || detailUser.nickName) {
@@ -645,6 +872,10 @@
             }
             if (detailUser.signature) bio = String(detailUser.signature);
             if (detailUser.secUid) secUid = String(detailUser.secUid);
+          }
+          if (detailStats && detailStats.followingCount !== undefined && detailStats.followingCount !== null) {
+            const parsed = Number(detailStats.followingCount);
+            if (Number.isFinite(parsed) && parsed >= 0) followingCount = Math.round(parsed);
           }
         } catch (_) {}
       }
@@ -657,9 +888,65 @@
         const bioEl = document.querySelector('[data-e2e="user-bio"]');
         if (bioEl) bio = (bioEl.innerText || "").trim();
       }
+      if (followingCount === null) {
+        const countEl = document.querySelector('[data-e2e="following-count"]');
+        if (countEl) {
+          const parsed = parseCompactCount(countEl.innerText);
+          if (parsed !== null) followingCount = parsed;
+        }
+      }
 
+      handle = handle.replace(/^@/, "");
       const selfKey = handle.toLowerCase();
+      reportProgress(35, `Reading @${handle || "profile"} bio & recent posts…`);
+
+      // Collect recent posts (from buffered /api/post/item_list + DOM grid)
+      const recent_posts = [];
+      const seenPosts = new Set();
+      const pushPost = (p) => {
+        if (!p || (!p.caption && (!p.hashtags || !p.hashtags.length))) return;
+        const caption = String(p.caption || "").trim().replace(/\s+/g, " ").slice(0, 240);
+        const key = caption.slice(0, 60).toLowerCase();
+        if (key && seenPosts.has(key)) return;
+        if (key) seenPosts.add(key);
+        const hashtags = Array.isArray(p.hashtags) ? p.hashtags.slice(0, 12) : [];
+        if (!hashtags.length) {
+          const mTags = caption.match(/#[\p{L}\p{N}_]+/gu) || [];
+          for (const t of mTags) {
+            const clean = t.slice(1).toLowerCase();
+            if (clean && !hashtags.includes(clean)) hashtags.push(clean);
+          }
+        }
+        recent_posts.push({
+          caption,
+          hashtags,
+          audio_title: String(p.audio_title || "").trim().slice(0, 100)
+        });
+      };
+
+      for (const p of recentPagePosts) {
+        if (recent_posts.length >= 20) break;
+        if (!selfKey || !p.author || p.author === selfKey) pushPost(p);
+      }
+      const postNodes = document.querySelectorAll('[data-e2e="user-post-item"]');
+      for (const node of postNodes) {
+        if (recent_posts.length >= 20) break;
+        const descEl = node.querySelector('[data-e2e="user-post-item-desc"]');
+        const imgEl = node.querySelector("img[alt]");
+        const linkEl = node.querySelector("a[title]");
+        const caption =
+          (descEl && (descEl.innerText || "").trim()) ||
+          (imgEl && (imgEl.getAttribute("alt") || "").trim()) ||
+          (linkEl && (linkEl.getAttribute("title") || "").trim()) ||
+          "";
+        if (caption) pushPost({ caption, hashtags: [], audio_title: "" });
+      }
+
+      reportProgress(45, `Found ${recent_posts.length} posts; opening Following list…`);
+
       const localMap = new Map();
+      let apiTotal = null;
+      let privateFollowing = false;
       const addUser = (u) => {
         if (!u || typeof u !== "object") return;
         const h = String(u.uniqueId || u.handle || "").trim().replace(/^@/, "");
@@ -672,8 +959,152 @@
         });
       };
 
-      // 1. API fetch for this profile's secUid (does not mutate logged-in user's followingMap)
-      if (secUid) {
+      const onHookMsg = (event) => {
+        if (event.source !== window || !event.data || event.data.source !== "radar_page_hook") return;
+        if (event.data.platform !== "tiktok") return;
+        const url = event.data.url;
+        if (typeof url !== "string" || !url.includes("/api/user/list")) return;
+        try {
+          const parsed = new URL(url, location.origin);
+          if (parsed.searchParams.get("scene") !== "21") return;
+          const reqSecUid = parsed.searchParams.get("secUid") || "";
+          if (reqSecUid && secUid && reqSecUid !== secUid) return;
+        } catch (_) {
+          return;
+        }
+        try {
+          const payload = JSON.parse(event.data.body);
+          if (!payload || typeof payload !== "object") return;
+          const code = payload.statusCode !== undefined ? payload.statusCode : payload.status_code;
+          const msg = String(payload.statusMsg || payload.status_msg || "").toLowerCase();
+          if ((code !== undefined && code !== 0) || msg.includes("private")) {
+            privateFollowing = true;
+            return;
+          }
+          const list = payload.userList;
+          if (Array.isArray(list)) {
+            for (const item of list) addUser(item && item.user ? item.user : item);
+          }
+          const t = Number(payload.total);
+          if (Number.isFinite(t) && t >= 0 && (t > 0 || (Array.isArray(list) && list.length === 0 && payload.hasMore === false))) {
+            apiTotal = Math.round(t);
+          }
+        } catch (_) {}
+      };
+
+      const scrapeDialog = () => {
+        const dialog = document.querySelector('[role="dialog"], [data-e2e="follow-info-popup"]');
+        if (dialog) {
+          const dText = (dialog.innerText || "").toLowerCase();
+          if (dText.includes("private") || dText.includes("riêng tư")) {
+            if (!dialog.querySelector('a[href^="/@"]')) privateFollowing = true;
+          }
+        }
+        const nodes = document.querySelectorAll(
+          '[role="dialog"] a[href^="/@"], [data-e2e="follow-info-popup"] a[href^="/@"], [data-e2e="user-list-item"], [data-e2e="following-item"]'
+        );
+        for (const node of nodes) {
+          const link = node.tagName === "A" ? node : node.querySelector('a[href^="/@"]');
+          const href = (link && link.getAttribute("href")) || "";
+          const m = href.match(/\/@([^/?#]+)/);
+          if (!m) continue;
+          const container =
+            node.closest('[data-e2e="user-list-item"], [data-e2e="following-item"], li, [role="listitem"]') ||
+            node.parentElement ||
+            node;
+          const nameEl = container.querySelector('[data-e2e*="title" i], [data-e2e*="name" i], span, p');
+          addUser({ handle: m[1], name: nameEl ? (nameEl.innerText || "").trim() : "" });
+        }
+        return dialog;
+      };
+
+      const findDialogScroller = (dialog) => {
+        if (!dialog) return null;
+        const cands = Array.from(dialog.querySelectorAll("div, ul")).filter((el) => {
+          try {
+            const st = getComputedStyle(el);
+            return (
+              (st.overflowY === "auto" || st.overflowY === "scroll") &&
+              el.scrollHeight > el.clientHeight + 20
+            );
+          } catch (_) {
+            return false;
+          }
+        });
+        cands.sort((a, b) => b.scrollHeight - a.scrollHeight);
+        return cands[0] || dialog;
+      };
+
+      // Live modal click + page_hook capture
+      window.addEventListener("message", onHookMsg);
+      let openedDialog = null;
+      try {
+        const trigger =
+          document.querySelector('[data-e2e="following-count"]') ||
+          document.querySelector('[data-e2e="following"]');
+        if (trigger) {
+          try {
+            trigger.click();
+          } catch (_) {}
+          await sleep(800);
+          openedDialog = document.querySelector('[role="dialog"], [data-e2e="follow-info-popup"]');
+          if (!openedDialog && localMap.size === 0 && !privateFollowing) {
+            const parentBtn =
+              (typeof trigger.closest === "function" && trigger.closest('button, [role="button"], a')) ||
+              trigger.parentElement;
+            if (parentBtn && parentBtn !== trigger && typeof parentBtn.click === "function") {
+              try {
+                parentBtn.click();
+              } catch (_) {}
+            }
+          }
+        }
+
+        reportProgress(55, "Loading Following list…");
+        // Poll up to 4.5s for API response, private flag, or dialog links
+        for (let i = 0; i < 15; i++) {
+          openedDialog = scrapeDialog();
+          if (localMap.size > 0 || privateFollowing) break;
+          await sleep(300);
+        }
+
+        // Scroll dialog up to 3 times to load more following accounts
+        if (openedDialog && !privateFollowing) {
+          for (let i = 0; i < 3; i++) {
+            const scroller = findDialogScroller(openedDialog);
+            if (!scroller) break;
+            try {
+              scroller.scrollTop = scroller.scrollHeight;
+            } catch (_) {}
+            reportProgress(62 + i * 6, `Scrolling Following list (${i + 1}/3, ${localMap.size} found)…`);
+            await sleep(700);
+            scrapeDialog();
+          }
+        }
+        scrapeDialog();
+      } finally {
+        if (typeof window.removeEventListener === "function") {
+          window.removeEventListener("message", onHookMsg);
+        }
+        // Close the modal if we opened it
+        const closeBtn = document.querySelector(
+          '[role="dialog"] [data-e2e="modal-close-inner-button"], [role="dialog"] button[aria-label*="Close" i]'
+        );
+        if (closeBtn && typeof closeBtn.click === "function") {
+          try {
+            closeBtn.click();
+          } catch (_) {}
+        } else if (openedDialog && document.dispatchEvent) {
+          try {
+            document.dispatchEvent(
+              new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true })
+            );
+          } catch (_) {}
+        }
+      }
+
+      // Fallback: direct API fetch only if modal/hook yielded nothing and not private
+      if (localMap.size === 0 && secUid && !privateFollowing) {
         try {
           const apiUrl = `/api/user/list/?count=30&minCursor=0&maxCursor=0&scene=21&secUid=${encodeURIComponent(secUid)}`;
           const res = await fetch(apiUrl, { credentials: "include" });
@@ -683,42 +1114,39 @@
             if (Array.isArray(list)) {
               for (const item of list) addUser(item && item.user ? item.user : item);
             }
+            const t = Number(payload && payload.total);
+            if (Number.isFinite(t) && t >= 0 && t > 0) apiTotal = Math.round(t);
           }
         } catch (_) {}
       }
 
-      // 2. DOM fallback: click Following tab/count and scrape modal list
-      if (localMap.size === 0) {
-        const trigger = document.querySelector('[data-e2e="following-count"], [data-e2e="following"]');
-        if (trigger) {
-          try {
-            trigger.click();
-            await sleep(1500);
-          } catch (_) {}
-        }
-        const nodes = document.querySelectorAll('[data-e2e="user-list-item"], [data-e2e="following-item"]');
-        for (const node of nodes) {
-          const link = node.tagName === "A" ? node : node.querySelector('a[href^="/@"]');
-          const href = (link && link.getAttribute("href")) || "";
-          const m = href.match(/\/@([^/?#]+)/);
-          if (!m) continue;
-          const nameEl = node.querySelector('[data-e2e*="title" i], [data-e2e*="name" i], span, p');
-          addUser({ handle: m[1], name: nameEl ? (nameEl.innerText || "").trim() : "" });
-        }
-      }
-
       const following = Array.from(localMap.values()).slice(0, 40);
+      reportProgress(
+        82,
+        privateFollowing
+          ? `Following is private; collected ${recent_posts.length} posts`
+          : `Collected ${following.length} following & ${recent_posts.length} posts`
+      );
+      const finalCount =
+        typeof followingCount === "number" && followingCount >= 0
+          ? followingCount
+          : typeof apiTotal === "number" && apiTotal >= 0
+            ? apiTotal
+            : following.length;
       return {
         platform: "tiktok",
-        handle: handle.replace(/^@/, ""),
+        handle,
         display_name,
         bio,
         following,
-        following_count: following.length
+        following_count: finalCount,
+        following_private: privateFollowing,
+        recent_posts
       };
     }
 
     if (platform === "facebook") {
+      reportProgress(35, "Reading Facebook profile…");
       const href = location.href || "";
       let handle = "";
       const idMatch = href.match(/profile\.php\?id=(\d+)/);
@@ -737,6 +1165,7 @@
       }
       const h1 = document.querySelector("h1");
       const display_name = h1 ? (h1.innerText || "").trim() : "";
+      reportProgress(70, "Scanning visible profile links…");
       const localMap = new Map();
       const selfKey = handle.toLowerCase();
       const links = document.querySelectorAll('div[role="main"] a[href*="facebook.com/"]');
@@ -753,6 +1182,7 @@
         if (localMap.size >= 40) break;
       }
       const following = Array.from(localMap.values());
+      reportProgress(82, `Collected ${following.length} links from Facebook profile`);
       return {
         platform: "facebook",
         handle,
@@ -816,7 +1246,11 @@
 
     if (msg.type === "START_SCROLL") {
       autoEngage = msg.autoEngage !== false;
+      if (typeof window.postMessage === "function") {
+        window.postMessage({ source: "radar_content_ready" }, "*");
+      }
       if (!scrolling) {
+        assessedKeys.clear();
         scrolling = true;
         scrollStep();
       }
@@ -835,4 +1269,8 @@
       return true;
     }
   });
+
+  if (typeof window.postMessage === "function") {
+    window.postMessage({ source: "radar_content_ready" }, "*");
+  }
 })();

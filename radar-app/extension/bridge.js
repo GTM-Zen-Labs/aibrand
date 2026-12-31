@@ -4,6 +4,9 @@
   function connectKeepalive() {
     try {
       port = chrome.runtime.connect({ name: "radar-keepalive" });
+      port.onMessage.addListener((msg) => {
+        window.postMessage({ source: "radar_ext_bridge", type: "EVENT", event: msg }, "*");
+      });
       port.onDisconnect.addListener(() => {
         port = null;
         setTimeout(connectKeepalive, 2000);
@@ -25,16 +28,27 @@
   window.addEventListener("message", (event) => {
     if (event.source !== window || !event.data || event.data.source !== "radar_web_ui") return;
     const { reqId, payload } = event.data;
-    chrome.runtime.sendMessage(payload, (response) => {
-      const err = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
+    try {
+      chrome.runtime.sendMessage(payload, (response) => {
+        const err = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
+        window.postMessage(
+          {
+            source: "radar_ext_bridge",
+            reqId,
+            response: err ? { ok: false, error: err } : (response || { ok: false, error: "Empty response" })
+          },
+          "*"
+        );
+      });
+    } catch (err) {
       window.postMessage(
         {
           source: "radar_ext_bridge",
           reqId,
-          response: err ? { ok: false, error: err } : (response || { ok: false, error: "Empty response" })
+          response: { ok: false, error: String((err && err.message) || err) }
         },
         "*"
       );
-    });
+    }
   });
 })();
