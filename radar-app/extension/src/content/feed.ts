@@ -10,6 +10,27 @@ export interface ExtractedPost {
   audio_title: string;
 }
 
+const LIVE_URL_RE = /\/live(?:\/|$|\?)/i;
+
+export function isLiveUrl(url: string = location.href): boolean {
+  return LIVE_URL_RE.test(String(url || ""));
+}
+
+export function isLiveCard(card: ParentNode | null): boolean {
+  if (platform !== "tiktok" || !card || card === document) return false;
+  if (typeof card.querySelector !== "function") return false;
+  return Boolean(
+    card.querySelector('a[href*="/live"], [data-e2e*="live" i], [class*="LiveBadge" i]')
+  );
+}
+
+function isUnsafeClickTarget(el: HTMLElement): boolean {
+  if (typeof el.closest !== "function") return false;
+  return Boolean(
+    el.closest('a[href*="/live"], [data-e2e*="live" i], nav, header, [data-e2e="nav-following"]')
+  );
+}
+
 export function findActiveVideoCard(): ParentNode {
   const videos = Array.from(document.querySelectorAll("video")).filter(isVisible);
   if (!videos.length) return document;
@@ -166,6 +187,7 @@ export function findLikeButton(root: ParentNode = document): HTMLElement | null 
         e2e === "like-icon" ||
         e2e === "browse-like-icon" ||
         Boolean(el.querySelector('[data-e2e="like-icon"], [data-e2e="browse-like-icon"]'));
+      if (isUnsafeClickTarget(el)) continue;
       if (pressed === "true" || unlikePrefixes.some((p) => aria.startsWith(p))) continue;
       if (hasLikeIcon || likePrefixes.some((p) => aria.startsWith(p))) {
         return el;
@@ -177,11 +199,12 @@ export function findLikeButton(root: ParentNode = document): HTMLElement | null 
 
 export function findFollowButton(root: ParentNode = document): HTMLElement | null {
   const followLabels = new Set(["follow", "theo dõi"]);
-  const scopes = root && root !== document ? [root, document] : [document];
+  const scopes = root && root !== document ? [root] : [document];
 
   for (const scope of scopes) {
     const all = Array.from(scope.querySelectorAll<HTMLElement>('[role="button"], button')).filter(isVisible);
     for (const el of all) {
+      if (isUnsafeClickTarget(el)) continue;
       const e2e = (el.getAttribute("data-e2e") || "").trim();
       const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
       const text = (el.innerText || "").trim().toLowerCase();

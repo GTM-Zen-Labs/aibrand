@@ -3,7 +3,7 @@ import { authHeaders } from "./auth";
 import { flushBuffer, scheduleFlush } from "./api";
 import { forwardBug, installServiceWorkerBugHandlers } from "./bugForwarder";
 import { handleCommand, stopScrollingAndFinish } from "./commands";
-import { EXTERNAL_COMMANDS, platformFromUrl, scanState } from "./state";
+import { EXTERNAL_COMMANDS, FEED_URLS, platformFromUrl, scanState } from "./state";
 import {
   emitProfileProgress,
   ensureContentScript,
@@ -167,6 +167,16 @@ chrome.runtime.onMessage.addListener((msg: Record<string, unknown>, sender, send
     sendResponse({ ok: true });
     return true;
   }
+
+  if (msgType === "OFF_FEED_REDIRECT") {
+    if (scanState.active && scanState.tabId && scanState.platform) {
+      const key: "tiktok" | "facebook" =
+        scanState.platform === "facebook" ? "facebook" : "tiktok";
+      void chrome.tabs.update(scanState.tabId, { url: FEED_URLS[key] });
+    }
+    sendResponse({ ok: true });
+    return true;
+  }
 });
 
 chrome.runtime.onMessageExternal.addListener((msg: Record<string, unknown>, _sender, sendResponse) => {
@@ -181,6 +191,11 @@ chrome.runtime.onMessageExternal.addListener((msg: Record<string, unknown>, _sen
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (!scanState.active || tabId !== scanState.tabId) return;
+  const currentUrl = changeInfo.url || tab?.url || "";
+  if (scanState.platform === "tiktok" && /\/live(?:\/|$|\?)/i.test(currentUrl)) {
+    await chrome.tabs.update(tabId, { url: FEED_URLS.tiktok });
+    return;
+  }
   if (changeInfo.status !== "complete") return;
   if (platformFromUrl(tab?.url) !== scanState.platform) return;
   await ensureContentScript(tabId);

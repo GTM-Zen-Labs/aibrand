@@ -5,9 +5,11 @@ import {
   extractVisiblePost,
   findActiveVideoCard,
   findFollowButton,
-  findLikeButton
+  findLikeButton,
+  isLiveCard,
+  isLiveUrl
 } from "./feed";
-import { isCheckpoint, sleep } from "./platform";
+import { isCheckpoint, platform, sleep } from "./platform";
 
 let scrolling = false;
 let autoEngage = true;
@@ -38,7 +40,9 @@ export function startScroll(engage: boolean): void {
 
 async function maybeAssessAndEngage(): Promise<void> {
   const card = findActiveVideoCard();
+  if (isLiveCard(card)) return;
   const post = extractVisiblePost(assessedKeys, card);
+  if (isLiveUrl(post.url)) return;
   const key = post.video_id
     ? `id:${post.video_id}`
     : `${post.url}|${post.author_handle}|${post.caption.slice(0, 40)}`;
@@ -120,6 +124,14 @@ async function scrollStep(): Promise<void> {
       stopScroll();
       void safeSendMessage({
         type: "CHECKPOINT_DETECTED",
+        url: location.href
+      });
+      return;
+    }
+    if (platform === "tiktok" && isLiveUrl(location.href)) {
+      stopScroll();
+      void safeSendMessage({
+        type: "OFF_FEED_REDIRECT",
         url: location.href
       });
       return;
