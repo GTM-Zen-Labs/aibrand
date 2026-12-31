@@ -33,6 +33,10 @@ export const vi: LocaleMessages = {
     language: "Ngôn ngữ"
   },
   header: {
+    systemOk: "Hệ thống OK",
+    systemChecking: "Đang kiểm tra…",
+    systemIssue: "Lỗi hệ thống",
+    recheckHint: "Nhấn để kiểm tra lại",
     extIdPlaceholder: "Chrome Extension ID",
     connectPing: "Kết nối / Ping",
     extNotConnected: "Chưa kết nối",

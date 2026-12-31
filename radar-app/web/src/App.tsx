@@ -306,10 +306,6 @@ export function App() {
     await signOut(auth);
   };
 
-  const handleExtIdChange = (value: string) => {
-    setExtId(value);
-  };
-
   const handleDetect = async () => {
     setDetected({ text: t.scan.detecting, tone: "neutral" });
     try {
@@ -515,19 +511,43 @@ export function App() {
     return <AuthScreen />;
   }
 
-  const extStatus: PillState =
+  const extLabel =
     extConn === "connected"
-      ? { text: t.header.extConnected, tone: "ok" }
+      ? t.header.extConnected
       : extConn === "reload"
-        ? { text: t.header.extReload, tone: "err" }
-        : { text: t.header.extNotConnected, tone: "neutral" };
+        ? t.header.extReload
+        : t.header.extNotConnected;
 
-  const dbStatus: PillState =
+  const dbLabel =
     dbConn === "ok"
-      ? { text: t.header.dbOk, tone: "ok" }
+      ? t.header.dbOk
       : dbConn === "offline"
-        ? { text: t.header.dbOffline, tone: "err" }
-        : { text: t.header.dbChecking, tone: "neutral" };
+        ? t.header.dbOffline
+        : t.header.dbChecking;
+
+  const systemStatus: PillState & { detail: string } =
+    extConn === "connected" && dbConn === "ok"
+      ? {
+          text: t.header.systemOk,
+          tone: "ok",
+          detail: `${extLabel} · ${dbLabel} (${t.header.recheckHint})`
+        }
+      : dbConn === "checking"
+        ? {
+            text: t.header.systemChecking,
+            tone: "neutral",
+            detail: `${extLabel} · ${dbLabel}`
+          }
+        : {
+            text:
+              extConn === "reload"
+                ? t.header.extReload
+                : dbConn === "offline"
+                  ? t.header.dbOffline
+                  : t.header.extNotConnected,
+            tone: "err",
+            detail: `${extLabel} · ${dbLabel} (${t.header.recheckHint})`
+          };
 
   const detectedPill: PillState = detected ?? {
     text: t.scan.autoDetectPending,
@@ -558,11 +578,11 @@ export function App() {
       <div className="content-col">
         <Header
           title={activeTab === "profiles" ? t.nav.profiles : t.nav.dashboard}
-          extId={extId}
-          extStatus={extStatus}
-          dbStatus={dbStatus}
-          onExtIdChange={handleExtIdChange}
-          onPing={() => void pingExtension()}
+          systemStatus={systemStatus}
+          onRecheck={() => {
+            void checkHealth();
+            void pingExtension();
+          }}
         />
         <main>
           {activeTab === "dashboard" ? (

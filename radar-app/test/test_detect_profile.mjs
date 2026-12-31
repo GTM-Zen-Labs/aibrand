@@ -5,7 +5,7 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const contentJs = fs.readFileSync(path.join(__dirname, "../extension/content.js"), "utf8");
+const contentJs = fs.readFileSync(path.join(__dirname, "../extension/dist/content.js"), "utf8");
 
 function createHarness({
   hostname,

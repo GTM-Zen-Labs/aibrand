@@ -31,6 +31,10 @@ export const en = {
     language: "Language"
   },
   header: {
+    systemOk: "System OK",
+    systemChecking: "Checking…",
+    systemIssue: "System issue",
+    recheckHint: "Click to re-check",
     extIdPlaceholder: "Chrome Extension ID",
     connectPing: "Connect / Ping",
     extNotConnected: "Not connected",
