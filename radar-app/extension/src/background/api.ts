@@ -69,7 +69,8 @@ export async function syncProfileToServer(
   platform: Platform,
   profile: ProfileData,
   styleOverride = "",
-  recomputeStyle = false
+  recomputeStyle = false,
+  locale = ""
 ): Promise<ProfileData> {
   if (!platform || !profile?.handle) return profile;
   const following = Array.isArray(profile.following) ? profile.following : [];
@@ -91,7 +92,8 @@ export async function syncProfileToServer(
         following,
         recent_posts: recentPosts,
         style_description: styleOverride || profile.style_description || "",
-        recompute_style: Boolean(recomputeStyle)
+        recompute_style: Boolean(recomputeStyle),
+        locale: locale || ""
       })
     });
     if (res.ok) {

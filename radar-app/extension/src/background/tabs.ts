@@ -131,7 +131,11 @@ export async function openOrReuseFeedTab(
 
 export async function openDashboard(): Promise<{ ok: boolean }> {
   const existing = await chrome.tabs.query({
-    url: ["http://127.0.0.1:8787/*", "http://localhost:8787/*"]
+    url: [
+      "https://radar.zen-labs.link/*",
+      "http://127.0.0.1:8787/*",
+      "http://localhost:8787/*"
+    ]
   });
   if (existing.length > 0 && existing[0].id) {
     const tab = existing[0];

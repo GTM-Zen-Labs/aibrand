@@ -308,6 +308,7 @@ def make_handler(
             bio = str(body.get("bio") or "").strip()
             style_desc = str(body.get("style_description") or "").strip()
             recompute_style = bool(body.get("recompute_style"))
+            locale = str(body.get("locale") or "").strip()
             following = normalize_following(body.get("following"))
             recent_posts = normalize_recent_posts(body.get("recent_posts"))
             derived_style = derive_style_from_following(
@@ -318,6 +319,7 @@ def make_handler(
                 handle=handle,
                 display_name=display_name,
                 use_llm=recompute_style,
+                locale=locale,
             )
             with pool.connection() as conn:
                 with conn.cursor(row_factory=dict_row) as cur:

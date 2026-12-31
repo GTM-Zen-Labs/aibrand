@@ -16,3 +16,31 @@ services:
       interval: 3s
       timeout: 3s
       retries: 10
+
+  backend:
+    build:
+      context: ..
+      dockerfile: radar-app/Dockerfile
+    container_name: radar-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - RADAR_DATABASE_URL=postgresql://${POSTGRES_USER:-radar}:${POSTGRES_PASSWORD:-radar}@postgres:5432/${POSTGRES_DB:-radar}
+      - RADAR_PORT=${RADAR_PORT:-8787}
+    ports:
+      - "${RADAR_PORT:-8787}:${RADAR_PORT:-8787}"
+    volumes:
+      - radar_logs:/app/local/radar_app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"RADAR_PORT\", \"8787\")}/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  radar_logs:

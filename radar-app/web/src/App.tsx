@@ -43,7 +43,7 @@ type ExtConnState = "disconnected" | "connected" | "reload";
 type DbConnState = "checking" | "ok" | "offline";
 
 export function App() {
-  const { t } = useLocale();
+  const { locale, t } = useLocale();
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
@@ -106,6 +106,7 @@ export function App() {
           await extSend(
             {
               type: "SET_AUTH",
+              apiBase: EXTENSION_API_BASE,
               auth: {
                 uid: currentUser.uid,
                 email: currentUser.email || "",
@@ -414,7 +415,8 @@ export function App() {
         {
           type: "SCAN_PROFILE_URL",
           profileUrl: url,
-          apiBase: EXTENSION_API_BASE
+          apiBase: EXTENSION_API_BASE,
+          locale
         },
         90000,
         extIdRef.current

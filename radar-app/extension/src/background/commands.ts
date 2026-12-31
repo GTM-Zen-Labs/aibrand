@@ -90,6 +90,7 @@ export async function handleCommand(
   }
 
   if (cmdType === "SET_AUTH") {
+    if (msg.apiBase) scanState.apiBase = String(msg.apiBase).replace(/\/+$/, "");
     const incoming = msg.auth as Partial<AuthState> | undefined;
     if (!incoming?.uid) {
       return { ok: false, error: "Invalid auth payload.", state: snap() };
@@ -162,7 +163,8 @@ export async function handleCommand(
       return { ok: false, error: "Could not read profile handle from that page." };
     }
     emitProfileProgress(88, "Researching & synthesizing profile style…");
-    const saved = await syncProfileToServer(platform, resp.profile, "", true);
+    const locale = String(msg.locale || "").trim();
+    const saved = await syncProfileToServer(platform, resp.profile, "", true, locale);
     if (
       scanState.profile?.handle &&
       scanState.profile.handle.toLowerCase() === String(saved.handle || "").toLowerCase()

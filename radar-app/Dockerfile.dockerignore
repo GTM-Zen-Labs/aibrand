@@ -1,0 +1,11 @@
+*
+!radar-app/server.py
+!radar-app/schema.sql
+!radar-app/backend/**
+!radar-app/web/index.html
+!radar-app/web/dist/**
+!tools/loop/**
+**/__pycache__
+**/*.pyc
+**/.env
+**/.env.*

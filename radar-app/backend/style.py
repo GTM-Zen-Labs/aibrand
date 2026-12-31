@@ -78,6 +78,11 @@ def normalize_recent_posts(raw: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def normalize_locale(locale: str = "") -> str:
+    code = str(locale or "").strip().lower()
+    return "vi" if code.startswith(("vi", "vn")) else "en"
+
+
 def synthesize_style_llm(
     platform: str,
     handle: str,
@@ -85,6 +90,7 @@ def synthesize_style_llm(
     bio: str,
     following: Sequence[Dict[str, str]],
     recent_posts: Sequence[Dict[str, Any]],
+    locale: str = "en",
 ) -> Optional[str]:
     gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
     qwen_key = os.environ.get("QWEN_API_KEY") or ""
@@ -114,16 +120,29 @@ def synthesize_style_llm(
         )
         context_lines.append(f"Following: {follows_txt}")
 
-    prompt = (
-        "Summarize this social media profile's content style and feed taste as plain text with "
-        "EXACTLY these 5 labeled lines (no markdown, no bullets, no extra text):\n"
-        "Core topics: <comma-separated main themes the account creates or focuses on>\n"
-        "Adjacent interests: <comma-separated broader themes inferred from followed creators>\n"
-        "Tone / Vibe: <comma-separated delivery style and emotional register>\n"
-        "Languages: <all languages seen in the account's posts AND followed creators>\n"
-        "Avoid: <comma-separated off-vibe categories to skip, e.g. brand ads, spam, unrelated drama>\n\n"
-        + "\n".join(line for line in context_lines if line)
-    )
+    lang = normalize_locale(locale)
+    if lang == "vi":
+        prompt = (
+            "Tóm tắt phong cách nội dung và gu xem feed của tài khoản mạng xã hội này bằng tiếng Việt "
+            "dưới dạng văn bản thuần (plain text) với ĐÚNG 5 dòng có nhãn sau (không markdown, không gạch đầu dòng, không thêm chữ thừa):\n"
+            "Chủ đề chính: <các chủ đề chính tài khoản tạo hoặc tập trung, cách nhau bằng dấu phẩy>\n"
+            "Sở thích liên quan: <các chủ đề mở rộng suy ra từ những creator đang follow, cách nhau bằng dấu phẩy>\n"
+            "Giọng điệu / Vibe: <phong cách thể hiện và cảm xúc, cách nhau bằng dấu phẩy>\n"
+            "Ngôn ngữ: <tất cả ngôn ngữ xuất hiện trong bài đăng VÀ các creator đang follow>\n"
+            "Tránh: <các nhóm nội dung lệch vibe cần bỏ qua, ví dụ: quảng cáo thương hiệu, spam, drama không liên quan>\n\n"
+            + "\n".join(line for line in context_lines if line)
+        )
+    else:
+        prompt = (
+            "Summarize this social media profile's content style and feed taste in English as plain text with "
+            "EXACTLY these 5 labeled lines (no markdown, no bullets, no extra text):\n"
+            "Core topics: <comma-separated main themes the account creates or focuses on>\n"
+            "Adjacent interests: <comma-separated broader themes inferred from followed creators>\n"
+            "Tone / Vibe: <comma-separated delivery style and emotional register>\n"
+            "Languages: <all languages seen in the account's posts AND followed creators>\n"
+            "Avoid: <comma-separated off-vibe categories to skip, e.g. brand ads, spam, unrelated drama>\n\n"
+            + "\n".join(line for line in context_lines if line)
+        )
 
     if gemini_key:
         model = os.environ.get("AGENT_PLATFORM_LLM_MODEL", "gemini-3.5-flash-lite")
@@ -194,10 +213,11 @@ def derive_style_from_following(
     handle: str = "",
     display_name: str = "",
     use_llm: bool = False,
+    locale: str = "en",
 ) -> str:
     posts = list(recent_posts or [])
     if use_llm:
-        llm_style = synthesize_style_llm(platform, handle, display_name, bio, following, posts)
+        llm_style = synthesize_style_llm(platform, handle, display_name, bio, following, posts, locale=locale)
         if llm_style:
             return llm_style
 
@@ -225,16 +245,17 @@ def derive_style_from_following(
         if f"#{k}" not in top_tags and v >= 2
     ][:6]
 
+    is_vi = normalize_locale(locale) == "vi"
     parts: List[str] = []
     themes = top_tags + top_kws
     if themes:
-        parts.append("Themes: " + ", ".join(themes[:8]))
+        parts.append(("Chủ đề: " if is_vi else "Themes: ") + ", ".join(themes[:8]))
     if bio.strip():
-        parts.append(f"Bio: {bio.strip()[:160]}")
+        parts.append(("Tiểu sử: " if is_vi else "Bio: ") + bio.strip()[:160])
     if posts:
         sample_caps = [str(p.get("caption") or "")[:90] for p in posts[:3] if p.get("caption")]
         if sample_caps:
-            parts.append("Recent content: " + " | ".join(sample_caps))
+            parts.append(("Nội dung gần đây: " if is_vi else "Recent content: ") + " | ".join(sample_caps))
     if following:
         creator_bits: List[str] = []
         for f in following[:15]:
@@ -243,7 +264,8 @@ def derive_style_from_following(
             if extra:
                 label = f"{label} ({extra[:60]})"
             creator_bits.append(label)
-        parts.append(f"Follows ({len(following)}): " + ", ".join(creator_bits))
+        follows_label = f"Đang follow ({len(following)}): " if is_vi else f"Follows ({len(following)}): "
+        parts.append(follows_label + ", ".join(creator_bits))
     return " | ".join(parts)[:700]
 
 

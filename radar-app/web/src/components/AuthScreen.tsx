@@ -81,6 +81,7 @@ export function AuthScreen() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder={t.auth.emailPlaceholder}
+              autoComplete="email"
               required
               autoFocus
             />
@@ -92,6 +93,7 @@ export function AuthScreen() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••••"
+              autoComplete={isSignUp ? "new-password" : "current-password"}
               required
             />
           </label>
