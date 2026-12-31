@@ -1,4 +1,5 @@
 import type { AuthState, PublicAuth } from "../shared/types";
+import { scanState } from "./state";
 
 let authState: AuthState | null = null;
 let authLoadPromise: Promise<void> | null = null;
@@ -10,14 +11,29 @@ export function ensureAuthLoaded(): Promise<void> {
         resolve();
         return;
       }
-      chrome.storage.local.get("radar_auth", (res) => {
+      chrome.storage.local.get(["radar_auth", "radar_api_base"], (res) => {
         const stored = res?.radar_auth as AuthState | undefined;
         authState = stored && stored.uid ? stored : null;
+        const storedBase = res?.radar_api_base;
+        if (typeof storedBase === "string" && storedBase.trim()) {
+          scanState.apiBase = storedBase.trim().replace(/\/+$/, "");
+        }
         resolve();
       });
     });
   }
   return authLoadPromise;
+}
+
+export async function setApiBase(raw: unknown): Promise<void> {
+  const cleaned = String(raw || "").trim().replace(/\/+$/, "");
+  if (!cleaned) return;
+  scanState.apiBase = cleaned;
+  if (chrome.storage?.local) {
+    await new Promise<void>((resolve) =>
+      chrome.storage.local.set({ radar_api_base: cleaned }, () => resolve())
+    );
+  }
 }
 
 export function getAuthState(): AuthState | null {

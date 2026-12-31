@@ -1,5 +1,5 @@
 import type { Platform } from "../shared/types";
-import { DASHBOARD_URL, FEED_URLS, platformFromUrl } from "./state";
+import { DASHBOARD_URL, FEED_URLS, platformFromUrl, scanState } from "./state";
 
 const keepalivePorts = new Set<chrome.runtime.Port>();
 
@@ -145,6 +145,7 @@ export async function openDashboard(): Promise<{ ok: boolean }> {
     }
     return { ok: true };
   }
-  await chrome.tabs.create({ url: DASHBOARD_URL, active: true });
+  const targetUrl = scanState.apiBase ? `${scanState.apiBase}/` : DASHBOARD_URL;
+  await chrome.tabs.create({ url: targetUrl, active: true });
   return { ok: true };
 }

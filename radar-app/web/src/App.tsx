@@ -467,6 +467,7 @@ export function App() {
         await extSend(
           {
             type: "UPDATE_PROFILE_STYLE",
+            apiBase: EXTENSION_API_BASE,
             platform: prof.platform,
             handle: prof.handle,
             style_description: styleDesc

@@ -87,7 +87,7 @@ function render(st: ScanSnapshot | null | undefined, errOverride = ""): void {
 }
 
 async function detect(): Promise<void> {
-  const res = await send({ type: "DETECT_CONTEXT", apiBase: "http://127.0.0.1:8787" });
+  const res = await send({ type: "DETECT_CONTEXT" });
   render(res.state, res.ok ? "" : res.error || "");
 }
 
@@ -107,8 +107,7 @@ el("btnStart").addEventListener("click", async () => {
     type: "START_SCAN",
     platform: "auto",
     durationSec: Math.round(mins * 60),
-    autoEngage: el<HTMLInputElement>("autoEngage").checked,
-    apiBase: "http://127.0.0.1:8787"
+    autoEngage: el<HTMLInputElement>("autoEngage").checked
   });
   render(res.state, res.ok ? "" : res.error || "");
 });

@@ -1,5 +1,13 @@
 import type { AuthState, ExtensionResponse, Platform, ProfileData } from "../shared/types";
-import { clearAuthState, ensureAuthLoaded, getAuthState, publicAuth, setAuthState, authHeaders } from "./auth";
+import {
+  authHeaders,
+  clearAuthState,
+  ensureAuthLoaded,
+  getAuthState,
+  publicAuth,
+  setApiBase,
+  setAuthState
+} from "./auth";
 import { clearFlushTimer, flushBuffer, postRunStatus, syncProfileToServer } from "./api";
 import { AUTH_GATED_COMMANDS, DEFAULT_API_BASE, platformFromUrl, scanState, snapshot } from "./state";
 import {
@@ -51,7 +59,7 @@ export async function stopScrollingAndFinish(
 }
 
 export async function detectContext(apiBase?: string): Promise<ExtensionResponse> {
-  if (apiBase) scanState.apiBase = apiBase.replace(/\/+$/, "");
+  if (apiBase) await setApiBase(apiBase);
   const tab = await findSocialTab();
   if (!tab || !tab.id) {
     return { ok: false, error: "Open a TikTok or Facebook tab first.", state: snap() };
@@ -90,7 +98,7 @@ export async function handleCommand(
   }
 
   if (cmdType === "SET_AUTH") {
-    if (msg.apiBase) scanState.apiBase = String(msg.apiBase).replace(/\/+$/, "");
+    if (msg.apiBase) await setApiBase(msg.apiBase);
     const incoming = msg.auth as Partial<AuthState> | undefined;
     if (!incoming?.uid) {
       return { ok: false, error: "Invalid auth payload.", state: snap() };
@@ -121,7 +129,7 @@ export async function handleCommand(
   }
 
   if (cmdType === "SCAN_PROFILE_URL") {
-    if (msg.apiBase) scanState.apiBase = String(msg.apiBase).replace(/\/+$/, "");
+    if (msg.apiBase) await setApiBase(msg.apiBase);
     const profileUrl = String(msg.profileUrl || "").trim();
     const platform = platformFromUrl(profileUrl);
     if (!platform || !/^https?:\/\//i.test(profileUrl)) {
@@ -166,10 +174,12 @@ export async function handleCommand(
     const locale = String(msg.locale || "").trim();
     const saved = await syncProfileToServer(platform, resp.profile, "", true, locale);
     if (
-      scanState.profile?.handle &&
-      scanState.profile.handle.toLowerCase() === String(saved.handle || "").toLowerCase()
+      !scanState.active ||
+      (scanState.profile?.handle &&
+        scanState.profile.handle.toLowerCase() === String(saved.handle || "").toLowerCase())
     ) {
       scanState.profile = saved;
+      if (!scanState.active) scanState.platform = platform;
     }
     emitProfileProgress(
       100,
@@ -179,6 +189,7 @@ export async function handleCommand(
   }
 
   if (cmdType === "UPDATE_PROFILE_STYLE") {
+    if (msg.apiBase) await setApiBase(msg.apiBase);
     const platform = (msg.platform as Platform) || scanState.platform;
     const handle = String(msg.handle || scanState.profile?.handle || "");
     const style = String(msg.style_description || "").trim();
@@ -203,8 +214,8 @@ export async function handleCommand(
     if (scanState.active) {
       await stopScrollingAndFinish("stopped");
     }
-    const apiBase = String(msg.apiBase || DEFAULT_API_BASE).replace(/\/+$/, "");
-    scanState.apiBase = apiBase;
+    const apiBase = String(msg.apiBase || scanState.apiBase || DEFAULT_API_BASE).replace(/\/+$/, "");
+    await setApiBase(apiBase);
 
     let platform: Platform =
       msg.platform && msg.platform !== "auto" ? (msg.platform as Platform) : "";
